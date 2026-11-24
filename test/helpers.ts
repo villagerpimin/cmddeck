@@ -1,8 +1,10 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { parseConfig } from "../src/shared/schema.ts";
 import { buildArgv } from "../src/shared/template.ts";
 import type { CommandDef, InstanceId, InstanceStateRecord, ProfileDef } from "../src/shared/types.ts";
@@ -179,4 +181,103 @@ export async function fixture(
       await srv.close();
     },
   };
+}
+
+/** 仓库根：helpers.ts 在 test/ 下，supervisor/cli 都以它为 cwd 启动 */
+const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+
+/**
+ * 起一个真实的 supervisor 子进程。
+ * 默认注入 CMDECK_LOG_HOME=${home}/logs：不注入就会落到真实的 ~/Library/Logs/CmdDeck，
+ * 而日志用 flags:"a" 追加、轮转走 truncate，跑测试等于往真日志里写。
+ */
+export function spawnMain(home: string, env: Record<string, string> = {}): ChildProcess {
+  return spawn(process.execPath, ["src/supervisor/main.ts"], {
+    cwd: REPO_ROOT,
+    env: { ...process.env, CMDECK_HOME: home, CMDECK_LOG_HOME: join(home, "logs"), ...env },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+}
+
+/** 连到 ${home}/supervisor.sock；连不上直接抛，由调用方轮询 */
+export async function connect(home: string): Promise<RpcClient> {
+  const cli = new RpcClient(join(home, "supervisor.sock"));
+  await cli.connect();
+  return cli;
+}
+
+/**
+ * 起 supervisor 并轮询到 socket 可用（最多 10s）。
+ * stop() 先 SIGTERM 等 close，10s 后 SIGKILL 兜底——测试绝不能挂在一个不听话的子进程上。
+ */
+export async function startSupervisor(
+  home: string,
+  env: Record<string, string> = {},
+): Promise<{ cli: RpcClient; proc: ChildProcess; stop: () => Promise<void> }> {
+  const proc = spawnMain(home, env);
+  let stderr = "";
+  proc.stderr?.on("data", (chunk: string | Buffer) => {
+    stderr += chunk.toString();
+  });
+  let closed = false;
+  const exited = new Promise<void>((resolveExited) => {
+    proc.on("close", () => {
+      closed = true;
+      resolveExited();
+    });
+  });
+
+  const deadline = Date.now() + 10_000;
+  let cli: RpcClient | undefined;
+  for (;;) {
+    try {
+      cli = await connect(home);
+      break;
+    } catch (err) {
+      if (closed) throw new Error(`supervisor 提前退出：${stderr || String(err)}`);
+      if (Date.now() > deadline) throw new Error(`supervisor 未在 10s 内就绪：${stderr}`);
+      await sleep(50);
+    }
+  }
+  const connected = cli;
+
+  const stop = async (): Promise<void> => {
+    if (!closed) {
+      try {
+        proc.kill("SIGTERM");
+      } catch {
+        // 已经退出
+      }
+      const timer = setTimeout(() => {
+        try {
+          proc.kill("SIGKILL");
+        } catch {
+          // 已经退出
+        }
+      }, 10_000);
+      await exited;
+      clearTimeout(timer);
+    }
+    await connected.close();
+  };
+  return { cli: connected, proc, stop };
+}
+
+/** 前台跑 supervisor，收集 stdout/stderr 并等它退出 */
+export async function runSupervisor(
+  home: string,
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  const proc = spawnMain(home);
+  let stdout = "";
+  let stderr = "";
+  proc.stdout?.on("data", (chunk: string | Buffer) => {
+    stdout += chunk.toString();
+  });
+  proc.stderr?.on("data", (chunk: string | Buffer) => {
+    stderr += chunk.toString();
+  });
+  const code = await new Promise<number | null>((resolveClose) => {
+    proc.on("close", (c) => resolveClose(c));
+  });
+  return { code, stdout, stderr };
 }
