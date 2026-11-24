@@ -168,7 +168,7 @@ commands:
     description: 内网穿透客户端
     kind: daemon                   # daemon | task
     cmd: "./frpc -c {config}"      # 支持 {var} 占位符
-    cwd: "/Users/pigzhu/Works/Frp"
+    cwd: "~/Works/Frp"
     shell: null                    # 覆盖 defaults
     env:
       FRP_LOG_LEVEL: info
@@ -465,7 +465,7 @@ v1 的"编排"限定为**分组 + 依赖顺序**，不做条件触发和定时�
 
 ```
 ┌─ 命令 ───────────────┬─ frpc ─────────────────────────────────┐
-│ ▾ 内网穿透            │ /Users/pigzhu/Works/Frp                │
+│ ▾ 内网穿透            │ ~/Works/Frp                │
 │   ● frpc      2h14m  │ ./frpc -c {config}                     │
 │ ▾ 本地服务            │ ── profile ─────────────────────────── │
 │   ○ valet    launchd │ ▸ 图库穿透   mac_comfy_gallery  ● 运行  │
@@ -484,7 +484,7 @@ v1 的"编排"限定为**分组 + 依赖顺序**，不做条件触发和定时�
 
 按钮"新建命令"打开表单，字段即数据模型字段。三个降低录入成本的设计：
 
-1. **粘贴即解析**：把 `cd /Users/pigzhu/Works/Frp && ./frpc -c frpc.toml` 粘进命令框，自动拆出 `cwd` 和 `cmd`，并把 `frpc.toml` 预填为一个 profile 的关联文件。解析失败就原样保留，不阻断。
+1. **粘贴即解析**：把 `cd ~/Works/Frp && ./frpc -c frpc.toml` 粘进命令框，自动拆出 `cwd` 和 `cmd`，并把 `frpc.toml` 预填为一个 profile 的关联文件。解析失败就原样保留，不阻断。
 2. **实时预览**：表单下方始终显示"将执行的命令"，随输入更新，占位符替换后的结果一目了然。
 3. **保存前校验**：`cwd` 是否存在、`vars` 是否覆盖了全部占位符、关联文件是否可读、命令首个 token 能否解析到可执行文件。校验失败**不阻断保存**（允许先存草稿），但列表项标黄并给出原因。
 
