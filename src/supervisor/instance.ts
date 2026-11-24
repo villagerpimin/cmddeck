@@ -84,6 +84,8 @@ export class Instance {
   private dataListeners: Array<(chunk: string) => void> = [];
   // 只认本次 launch 出来的进程组；从 prior / adopt 继承来的记录一律 false
   private owned = false;
+  /** 接管来的进程组：身份与日志 fd 都校验过，属于我们，但不是本次 spawn 的 */
+  private adopted = false;
   private restartTimer: NodeJS.Timeout | null = null;
   private startedAtMs: number | null = null;
   // 接管后的 1 s 存活探测定时器：stop/killForShutdown 必须清掉
@@ -169,6 +171,8 @@ export class Instance {
   clearResidual(): void {
     this.clearProbe();
     this.stopHealth();
+    this.owned = false;
+    this.adopted = false;
     this.rec.pid = null;
     this.rec.pgid = null;
     this.rec.procStartTime = null;
@@ -186,6 +190,7 @@ export class Instance {
     this.stopHealth();
     this.rec = structuredClone(rec);
     this.owned = false;
+    this.adopted = true;
     this.startedAtMs = null;
     const pgid = this.rec.pgid;
     if (pgid === null || !this.deps.groupAlive(pgid)) {
@@ -270,6 +275,7 @@ export class Instance {
       logPath: this.cfg.logPath,
     });
     this.owned = true;
+    this.adopted = false;
 
     this.startedAtMs = this.deps.now();
     this.rec.pid = proc.pid;
@@ -326,6 +332,7 @@ export class Instance {
     // 旧 run 的迟到事件直接忽略，也不能动 owned
     if (runIdAtLaunch !== this.runId) return;
     this.owned = false;
+    this.adopted = false;
     // 进程都没了，健康检查再跑只会把 crashed 覆盖成 unhealthy
     this.stopHealth();
     this.clearProbe();
@@ -407,8 +414,11 @@ export class Instance {
         this.markStopped(writeIntent);
         return;
       }
-      if (!this.owned || startTime === null || !this.deps.matchesIdentity(pid, { startTime })) {
-        // 组还活着但不归本 supervisor：一个信号都不发。
+      // 归属判据：本次 spawn 的（owned）或已校验过身份的接管进程组（adopted）才算「我们的」。
+      // killForShutdown 已在入口用 `!owned` 拦掉接管实例（supervisor 停机不该杀独立进程），
+      // 所以走到这里的 adopted 只可能来自用户显式 stop。
+      if (!(this.owned || this.adopted) || startTime === null || !this.deps.matchesIdentity(pid, { startTime })) {
+        // 组还活着但不归本 supervisor，或身份对不上：一个信号都不发。
         // 这条分支绝不能退化成 killGroup——pgid 可能已被系统复用给无关进程组。
         this.rec.lastError = `无法确认 pgid=${pgid} 的归属，已仅清除追踪；确需回收请手动 kill -TERM -${pgid}`;
         this.notify();

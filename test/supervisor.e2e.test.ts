@@ -192,9 +192,10 @@ test("残留进程组（身份匹配）：旧组被回收，新实例启动，�
     if (groupAlive(orphan.pid!)) killGroup(orphan.pid!, "SIGKILL");
   }
 });
-test("组长已退出但进程组还活着：旧组也被回收再启动（不产生第二份）", async () => {
+test("组长已退出但进程组还活着：拒绝启动、且一个信号都不发", async () => {
   const home = await mkTmpHome({ commands: [{ id: "a", name: "a", cmd: "sleep 300", cwd: "/tmp" }] });
-  // 造一个「组长马上退出、子进程留在组里」的进程组：身份校验会因为这个而失败
+  // 造一个「组长马上退出、子进程留在组里」的进程组：身份校验必然失败，
+  // 此时 pgid 可能已被系统复用给无关进程组，杀它等于误杀别人的进程。
   const leader = spawn("/bin/sh", ["-c", "sleep 300 & exit 0"], { detached: true, stdio: "ignore" });
   const startTime = processIdentity(leader.pid!)!.startTime;
   await new Promise<void>((r) => leader.on("close", () => r()));
@@ -208,12 +209,16 @@ test("组长已退出但进程组还活着：旧组也被回收再启动（不�
         command: "sleep 300 &", logPath: null, restarts: 0, lastExit: null, lastError: null } } }));
     const { cli, stop } = await startSupervisor(home);
     try {
+      // 证伪点一：pty 分支若无条件 killGroup，这里那组进程就没了
+      assert.equal(pgrepGroup(leader.pid!).length, 1);
       const st = await cli.request<any>("instances.status", { instanceId: "a/default" });
-      // 证伪点：若「旧组回收」要求组长身份匹配，这里会放行 → 同一 profile 变成两份
-      assert.equal(st.state, "running");
-      assert.equal(pgrepGroup(leader.pid!).length, 0);     // 组长死了，整组仍然被收掉
-      assert.equal(pgrepGroup(st.pgid).length, 1);
+      // 证伪点二：身份不明时不得启动，否则同一 profile 会变成两份
+      assert.notEqual(st.state, "running");
+      assert.equal(pgrepGroup(leader.pid!).length, 1);      // 仍然只有原来那一份
+      await cli.request("instances.clearResidual", { instanceId: "a/default" });
+      assert.equal(pgrepGroup(leader.pid!).length, 1);      // clearResidual 同样不杀
     } finally { await stop(); }
+    assert.equal(pgrepGroup(leader.pid!).length, 1);        // 关机也不杀不归自己管的组
   } finally {
     if (groupAlive(leader.pid!)) killGroup(leader.pid!, "SIGKILL");
   }
@@ -344,6 +349,36 @@ test("pipe 实例接管：supervisor 崩溃后子进程继续写日志，重启�
       assert.equal(st.pid, pid);
       assert.equal(st.state, "running");
     } finally { await third.stop(); }
+  } finally {
+    if (groupAlive(pid)) killGroup(pid, "SIGKILL");
+  }
+});
+test("接管的 pipe 实例可以被用户 stop 掉（不是只清追踪）", async () => {
+  const logHome = await mkTmpDir();
+  const home = await mkTmpHome({ commands: [{ id: "p", name: "p",
+    cmd: "while true; do echo tick; sleep 0.2; done", cwd: "/tmp", io: "pipe" }] });
+  let pid = 0;
+  const first = await startSupervisor(home, { CMDECK_LOG_HOME: logHome });
+  try {
+    await first.cli.request("instances.start", { instanceId: "p/default" });
+    pid = (await first.cli.request<any>("instances.status", { instanceId: "p/default" })).pid;
+    await waitFor(() => groupAlive(pid), 5000);
+    first.proc.kill("SIGKILL");
+    await new Promise<void>((r) => first.proc.on("close", () => r()));
+  } finally { await first.stop(); }
+  try {
+    const second = await startSupervisor(home, { CMDECK_LOG_HOME: logHome });
+    try {
+      const st = await second.cli.request<any>("instances.status", { instanceId: "p/default" });
+      assert.equal(st.pid, pid);                            // 先确认接管成功
+      // 证伪点：adopt 若不标记归属，stop 只会清追踪、进程组仍在，且 lastError 写假话
+      await second.cli.request("instances.stop", { instanceId: "p/default", force: true });
+      await waitFor(() => !groupAlive(pid), 5000, "接管实例被 stop 后进程组消失");
+      assert.equal(groupAlive(pid), false);
+      const after = await second.cli.request<any>("instances.status", { instanceId: "p/default" });
+      assert.equal(after.state, "stopped");
+      assert.doesNotMatch(after.lastError ?? "", /无法确认.*归属/);   // 归属已校验过，不能写这句话
+    } finally { await second.stop(); }
   } finally {
     if (groupAlive(pid)) killGroup(pid, "SIGKILL");
   }

@@ -148,8 +148,10 @@ export async function reconcile(
         continue;
       }
 
-      // 4. pty：先确认旧组消失再启动
-      await restart(inst, rec, deps, true);
+      // 4. pty：旧 master 已随 supervisor 失效，但**只有确认身份才允许杀旧组**。
+      //    组长已退出（nohup/setsid 起的）时 matchesIdentity 不成立，此时 pgid 可能已被系统
+      //    复用给无关进程组——无条件 killGroup 就是误杀。宁可报错不启动。
+      await restart(inst, rec, deps, confirmIdentity(rec, deps));
       result.restarted.push(id);
     } catch (err) {
       result.errors.push({ id, message: errorMessage(err) });
