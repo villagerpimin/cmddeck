@@ -45,3 +45,21 @@ test("profile.files 里的 ~ 也能被白名单解析（否则写配置会被拒
   const resolved = (def?.profiles[0]?.files ?? []).map((f) => resolveFrom(f, def?.cwd ?? "/"));
   assert.deepEqual(resolved, [join(HOME, "shared.toml"), join(HOME, "proj/local.toml")]);
 });
+
+test("configFiles：解析路径与备注，缺省是空数组", () => {
+  const withFiles = parseConfig({
+    version: 1,
+    commands: [{ id: "x", cmd: "run", cwd: "/tmp", configFiles: [{ path: "a.toml", note: "改完要重启" }] }],
+  }, "/base");
+  assert.deepEqual(withFiles.commands[0]?.configFiles, [{ path: "a.toml", note: "改完要重启" }]);
+
+  // 只给 path：note 补 null
+  const noteOmitted = parseConfig({
+    version: 1,
+    commands: [{ id: "y", cmd: "run", cwd: "/tmp", configFiles: [{ path: "b.json" }] }],
+  }, "/base");
+  assert.deepEqual(noteOmitted.commands[0]?.configFiles, [{ path: "b.json", note: null }]);
+
+  const none = parseConfig({ version: 1, commands: [{ id: "z", cmd: "run", cwd: "/tmp" }] }, "/base");
+  assert.deepEqual(none.commands[0]?.configFiles, []);
+});

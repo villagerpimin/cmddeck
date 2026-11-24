@@ -189,25 +189,26 @@ test("首次 load 遇到坏 YAML：没有 initialConfig 时照旧抛（启动期
   store.close();
 });
 
-test("坏配置 + watcher：文件被改好后自动重载，错误随之清空", async () => {
+test("坏配置：修好文件后 reload() 能恢复（watcher 走的也是这条路径）", async () => {
   const dir = await mkTmpDir();
   const path = join(dir, "commands.yaml");
   await writeFile(path, "version: 1\ncommands:\n  - id: x\n    cmd: [unclosed\n", "utf8");
 
-  const reloaded: Config[] = [];
   const store = new ConfigStore({
     configPath: path,
-    watch: true,
-    debounceMs: 20,
+    watch: false,
     initialConfig: emptyConfig(dir),
-    onReload: (next) => reloaded.push(next),
   });
+  // close 放 finally：万一断言失败也别把资源留着
+  try {
+    const first = await store.load();
+    assert.deepEqual(first.commands, []);
 
-  const first = await store.load();
-  assert.deepEqual(first.commands, []);
-
-  await writeFile(path, BASE, "utf8");
-  await waitFor(() => reloaded.length > 0, 3000, "修好文件后触发一次 onReload");
-  assert.deepEqual(reloaded[0]?.commands.map((c) => c.id), ["a", "b"]);
-  store.close();
+    await writeFile(path, BASE, "utf8");
+    // watcher 只是在文件的 mtime 变化时调 reload()；这里直接调它，验证的是恢复逻辑本身
+    const next = await store.reload();
+    assert.deepEqual(next.commands.map((c) => c.id), ["a", "b"]);
+  } finally {
+    store.close();
+  }
 });

@@ -13,6 +13,9 @@ export interface HealthDef {
   intervalMs: number; timeoutMs: number; failures: number;
 }
 export interface ProfileDef { id: string; name: string; vars: Record<string, string>; files: string[] }
+/** 命令级配置文件登记项：路径（相对 cwd / 绝对 / ~）+ 备注 */
+export interface ConfigFileDef { path: string; note: string | null }
+
 export interface CommandDef {
   id: string; name: string; description: string | null;
   kind: "daemon" | "task";
@@ -23,6 +26,8 @@ export interface CommandDef {
   io: "pty" | "pipe";
   maxStartWaitMs: number;
   notesFile: string | null;
+  /** 用户手动登记、可在界面里编辑的配置文件 */
+  configFiles: ConfigFileDef[];
   profiles: ProfileDef[];
 }
 export interface GroupDef { id: string; name: string; order: "sequential" | "parallel" }

@@ -99,3 +99,30 @@ test("tailer 模式不轮转", async () => {
   assert.equal(await lg.rotateIfNeeded(), false);
   assert.equal(existsSync(p + ".1"), false);
 });
+
+test("clear()：截断文件并清空环形缓冲，之后还能继续写", async () => {
+  const p = join(await mkTmpDir(), "c.log");
+  const lg = new InstanceLogger({ filePath: p, ringLines: 10 });
+  lg.append("first\n");
+  await lg.flush();
+  assert.equal(await readFile(p, "utf8"), "first\n");
+  assert.match(lg.snapshot(), /first/);
+
+  lg.clear();
+  assert.equal(await readFile(p, "utf8"), "");
+  // 环形缓冲必须一起清：否则 logs.tail 还能读到「已经删掉」的内容
+  assert.equal(lg.snapshot(), "");
+
+  // append 模式下截断后接着写，落在文件头而不是留空洞
+  lg.append("second\n");
+  await lg.flush();
+  assert.equal(await readFile(p, "utf8"), "second\n");
+  await lg.close();
+});
+
+test("clear() 对不存在的文件不抛（等同于已经是空的）", () => {
+  const p = join("/tmp", `cmddeck-none-${Date.now()}.log`);
+  const lg = new InstanceLogger({ filePath: p });
+  assert.doesNotThrow(() => { lg.clear(); });
+  lg.close().catch(() => {});
+});

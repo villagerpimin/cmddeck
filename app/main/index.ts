@@ -80,15 +80,27 @@ function makeWindow(): BrowserWindow {
   if (process.env.CMDECK_SMOKE === "1") {
     w.webContents.once("did-finish-load", () => {
       setTimeout(() => {
-        // CMDECK_SHOT=<path> 顺手存一张窗口截图：调视觉时比只看 innerText 有用
+        // CMDECK_SHOT=<path> 存一张窗口截图；CMDECK_SMOKE_TAB=<tab 文案> 先切到那个 tab，
+        // 调界面时能直接看到目标面板，而不是只看默认的概览页
         const shotPath = process.env.CMDECK_SHOT;
-        const shot = shotPath === undefined
-          ? Promise.resolve()
-          : w.webContents.capturePage().then((img) => { writeFileSync(shotPath, img.toPNG()); });
-        void shot
-          .then(() => w.webContents.executeJavaScript("document.body.innerText"))
-          .then((text: unknown) => {
-            console.log(`SMOKE_TEXT_BEGIN\n${String(text)}\nSMOKE_TEXT_END`);
+        const tabName = process.env.CMDECK_SMOKE_TAB;
+        void (async (): Promise<string> => {
+          if (tabName !== undefined && tabName !== "") {
+            await w.webContents.executeJavaScript(`(() => {
+              const b = [...document.querySelectorAll(".tabs .tab")].find((x) => x.textContent.trim() === ${JSON.stringify(tabName)});
+              if (b) b.click();
+              return b !== undefined;
+            })()`);
+            await new Promise((r) => { setTimeout(r, 400); });
+          }
+          if (shotPath !== undefined) {
+            const img = await w.webContents.capturePage();
+            writeFileSync(shotPath, img.toPNG());
+          }
+          return String(await w.webContents.executeJavaScript("document.body.innerText"));
+        })()
+          .then((text) => {
+            console.log(`SMOKE_TEXT_BEGIN\n${text}\nSMOKE_TEXT_END`);
             app.exit(0);
           })
           .catch((err: unknown) => {

@@ -24,6 +24,13 @@ import type { OrchestratorDeps } from "./orchestrator.ts";
 import { logFdMatches, reconcile } from "./reconcile.ts";
 import { StateStore } from "./state.ts";
 
+/** 配置 tab 的条目：来自 profile.files（只读）或命令级 configFiles（可编辑备注与移除） */
+export interface ConfigFileEntry {
+  path: string;
+  note: string | null;
+  from: "profile" | "command";
+}
+
 /** 对外的实例状态：全部从 Instance 现取，不另建一份（两份状态必然漂移） */
 export interface InstanceStatus {
   state: InstanceState;
@@ -108,6 +115,10 @@ function allowedWritePaths(config: Config, home: string): Set<string> {
       for (const file of profile.files) {
         allowed.add(resolveFrom(file, command.cwd));
       }
+    }
+    // 命令级手动登记的配置文件：用户显式加进来的路径，同样视为可写
+    for (const entry of command.configFiles) {
+      allowed.add(resolveFrom(entry.path, command.cwd));
     }
     if (command.notesFile !== null) {
       allowed.add(resolveFrom(command.notesFile, home));
@@ -549,6 +560,9 @@ export async function main(): Promise<void> {
           profiles: def.profiles.map((p) => p.id),
           group: def.group,
           io: def.io,
+          // 左侧列表右键「复制命令」用；模板原文（{var} 不展开），与详情页显示一致
+          cmd: def.cmd,
+          cwd: def.cwd,
         })),
         // 侧栏分组树要用名字，光有 command.group 拼不出来
         groups: config.groups.map((g) => ({ id: g.id, name: g.name })),
@@ -563,18 +577,27 @@ export async function main(): Promise<void> {
         const snapshot = await readDocFile(configPath);
         const raw = loadDoc(snapshot.text).toJS() as { commands?: Array<Record<string, unknown>> } | null;
         const command = (raw?.commands ?? []).find((c) => c !== null && c !== undefined && c.id === commandId) ?? null;
-        // 前端要按绝对路径做 files.read/write（写白名单也是按绝对路径判的），一次算好给出去：
-        // profile.files 相对该命令的 cwd 解析，与 allowedWritePaths 保持同一套规则
+        // 前端要按绝对路径做 files.read/write（写白名单也是按绝对路径判的），一次算好给出去。
+        // 两个来源：profile.files（只读展示）与命令级 configFiles（用户手动登记，带备注、可编辑）
         const def = config.commands.find((c) => c.id === commandId);
-        const files: string[] = [];
+        const entries: ConfigFileEntry[] = [];
         if (def !== undefined) {
           for (const profile of def.profiles) {
             for (const file of profile.files) {
-              files.push(resolveFrom(file, def.cwd));
+              entries.push({ path: resolveFrom(file, def.cwd), note: null, from: "profile" });
             }
           }
+          for (const entry of def.configFiles) {
+            entries.push({ path: resolveFrom(entry.path, def.cwd), note: entry.note, from: "command" });
+          }
         }
-        return { command, files: [...new Set(files)], mtime: snapshot.mtimeMs };
+        // 同一路径两处都登记时保留命令级那条：它带备注，也更符合用户预期
+        const byPath = new Map<string, ConfigFileEntry>();
+        for (const entry of entries) {
+          if (byPath.get(entry.path)?.from === "command") continue;
+          byPath.set(entry.path, entry);
+        }
+        return { command, files: [...byPath.values()], mtime: snapshot.mtimeMs };
       },
       "commands.upsert": async (params: any) => ({
         config: await configStore.upsert(commandInput(params), expectedMtime(params)),
@@ -674,6 +697,22 @@ export async function main(): Promise<void> {
       },
       "instances.clearResidual": async (params: any) => {
         find(params.instanceId).clearResidual();
+        return { ok: true };
+      },
+      "logs.clear": async (params: any) => {
+        const instanceId = requireString(params?.instanceId, "instanceId") as InstanceId;
+        const logger = loggers.get(instanceId);
+        if (logger !== undefined) {
+          logger.clear();
+          return { ok: true };
+        }
+        // 没有对应 logger（命令已从配置里删掉）：直接截断磁盘文件，ENOENT 等同于已经是空的
+        const path = instanceLogPath(logHome(), instanceId);
+        try {
+          await writeFile(path, "", "utf8");
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+        }
         return { ok: true };
       },
       "logs.tail": async (params: any) => tail(params),

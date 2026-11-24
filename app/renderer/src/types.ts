@@ -26,6 +26,16 @@ export interface CommandInfo {
   profiles: string[];
   group: string | null;
   io: "pty" | "pipe";
+  /** 模板原文（{var} 不展开），左侧列表「复制命令」用 */
+  cmd: string;
+  cwd: string;
+}
+
+/** 配置 tab 的条目：来自 profile.files（只读）或命令级 configFiles（可改备注） */
+export interface ConfigFileEntry {
+  path: string;
+  note: string | null;
+  from: "profile" | "command";
 }
 
 export interface LogEvent {

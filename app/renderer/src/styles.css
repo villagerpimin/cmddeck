@@ -391,3 +391,44 @@ button.danger:hover:not(:disabled) { background: #2a1618; color: #f5b8b5; }
 }
 .subtab:hover { background: var(--bg-row); color: var(--text); }
 .subtab.active { background: var(--bg-row-active); border-color: #33405a; color: var(--text); }
+
+/* ===== 配置列表 ===== */
+.cfglist {
+  display: flex; flex-direction: column; gap: 4px;
+  flex: none; max-height: 42%; overflow-y: auto; padding-right: 2px;
+}
+.cfgrow {
+  display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1.6fr) minmax(0, 1fr) auto auto;
+  align-items: center; gap: 10px;
+  padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px;
+  background: var(--bg-panel); cursor: pointer;
+  transition: border-color .12s ease, background .12s ease;
+}
+.cfgrow:hover { border-color: var(--line-strong); }
+.cfgrow.active { border-color: #33405a; background: var(--bg-row-active); }
+.cfg-name { font: 12px var(--mono); color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cfg-path { font: 11px var(--mono); color: var(--text-faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cfg-note {
+  padding: 4px 8px; border-radius: 6px; border: 1px solid transparent;
+  background: transparent; color: var(--text-dim); font: 11.5px inherit; outline: none;
+  width: 100%; min-width: 0;
+}
+.cfg-note:hover { border-color: var(--line-strong); }
+.cfg-note:focus { border-color: #3d5573; background: #10131a; color: var(--text); }
+.cfg-note.ro { color: var(--text-faint); font-style: italic; }
+.cfg-actions { display: flex; gap: 6px; flex: none; }
+
+/* ===== 分组操作 ===== */
+.group-menu { display: flex; gap: 6px; padding: 6px 4px 8px; }
+.group-add { margin-top: 6px; width: 100%; justify-content: flex-start; }
+
+/* ===== 顶部一次性提示 ===== */
+.flash {
+  font-size: 11px; color: #6fd39b; background: #16261e;
+  padding: 3px 10px; border-radius: 999px;
+  animation: flashin .18s ease-out;
+}
+@keyframes flashin { from { opacity: 0; transform: translateY(-3px); } }
+
+/* ===== 日志工具条 ===== */
+.log-bar { display: flex; align-items: center; gap: 8px; flex: none; }

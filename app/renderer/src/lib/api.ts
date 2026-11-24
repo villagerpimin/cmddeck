@@ -1,5 +1,5 @@
 /** renderer 唯一的 IPC 入口。组件不直接碰 window.cmddeck，方便 mock 与集中处理错误。 */
-import type { CommandInfo, InstanceStatus } from "../types.ts";
+import type { CommandInfo, ConfigFileEntry, InstanceStatus } from "../types.ts";
 
 export interface CommandsListResult {
   commands: CommandInfo[];
@@ -41,15 +41,15 @@ export const rpc = {
     api().request("groups.delete", { groupId, expectedMtime }),
   startGroup: (groupId: string) => api().request("groups.start", { groupId }),
   stopGroup: (groupId: string) => api().request("groups.stop", { groupId }),
-  /** 表单预填：拿该命令在 YAML 里的原始字段（含 UI 不暴露的键） */
+  /** 表单预填 + 配置 tab：原始字段与配置文件条目（已解析成绝对路径） */
   getCommand: (commandId: string) =>
-    api().request<{ command: Record<string, unknown> | null; files: string[]; mtime: number }>(
-      "commands.get",
-      { commandId },
-    ),
+    api().request<{
+      command: Record<string, unknown> | null;
+      files: ConfigFileEntry[];
+      mtime: number;
+    }>("commands.get", { commandId }),
   validate: (command: Record<string, unknown>) => api().request<ValidateResult>("validate", { command }),
   reloadConfig: () => api().request("config.reload"),
-
   readFile: (path: string) => api().request<FileReadResult>("files.read", { path }),
   writeFile: (path: string, content: string, expectedMtime?: number) =>
     api().request<FileWriteResult>("files.write", { path, content, expectedMtime }),
@@ -59,6 +59,8 @@ export const rpc = {
   writeNotes: (commandId: string, content: string, expectedMtime?: number) =>
     api().request<NotesResult>("notes.write", { commandId, content, expectedMtime }),
 
+  /** 清空该实例的日志（文件与内存缓冲一起清） */
+  clearLog: (instanceId: string) => api().request("logs.clear", { instanceId }),
   tail: (instanceId: string) =>
     api().request<{ offset: number; data: string }>("logs.tail", { instanceId }),
 };

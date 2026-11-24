@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import type { CommandInfo, InstanceStatus, SupervisorInfo } from "./types.ts";
+import type { CommandInfo, ConfigFileEntry, InstanceStatus, SupervisorInfo } from "./types.ts";
 import type { CommandsListResult } from "./lib/api.ts";
 import { errText, rpc } from "./lib/api.ts";
 import CommandForm from "./components/CommandForm.tsx";
@@ -76,11 +76,14 @@ export default function App() {
   /** undefined = 不在编辑；null = 新建；string = 编辑该命令 */
   const [editing, setEditing] = useState<string | null | undefined>(undefined);
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
-  const [files, setFiles] = useState<string[]>([]);
+  /** 展开「⋯」操作的分组 id */
+  const [groupMenu, setGroupMenu] = useState<string | null>(null);
+  const [configFiles, setConfigFiles] = useState<ConfigFileEntry[]>([]);
   const [activeFile, setActiveFile] = useState<string | null>(null);
-  /** supervisor 进程视角的状态：连接态由 status 给，能不能「停止」看 managedPid */
   const [sup, setSup] = useState<SupervisorInfo | null>(null);
   const [supBusy, setSupBusy] = useState(false);
+  /** 一次性提示（复制成功等），2 秒后自动消失 */
+  const [flash, setFlash] = useState<string | null>(null);
 
   const refresh = useCallback(async (): Promise<void> => {
     try {
@@ -105,7 +108,6 @@ export default function App() {
     void refresh();
   }, [status, refresh]);
 
-  // 配置被外部改动后 supervisor 会推 state 事件，顺手刷新保证侧栏与磁盘一致
   useEffect(() => {
     const off = window.cmddeck.onEvent((e) => {
       if (e.type === "state" && typeof e.instanceId === "string") {
@@ -131,29 +133,80 @@ export default function App() {
     return off;
   }, [selected]);
 
-  // 选中实例后先拉一次历史日志，再靠事件增量
   useEffect(() => {
     if (selected === null || status !== "connected") return;
     setLog("");
     void rpc.tail(selected).then((r) => { setLog(decodeLog(r.data)); }).catch(() => { setLog(""); });
   }, [selected, status]);
 
-  // supervisor 进程状态轮询：启动要经历「未运行 → 启动中 → 已连接」，
-  // 光靠 status 事件看不到中间态，1.5s 一次 IPC 足够且开销可忽略。
+  // supervisor 进程状态轮询：启动要经历「未运行 → 启动中 → 已连接」，光靠 status 事件看不到中间态
   useEffect(() => {
     let alive = true;
     const tick = async (): Promise<void> => {
       try {
         const info = await window.cmddeck.supervisorInfo();
         if (alive) setSup(info);
-      } catch {
-        // 主进程还没装好 handler 时忽略，下一 tick 再试
-      }
+      } catch { /* 主进程还没装好 handler 时忽略 */ }
     };
     void tick();
     const timer = setInterval(() => { void tick(); }, 1500);
     return () => { alive = false; clearInterval(timer); };
   }, []);
+
+  useEffect(() => {
+    const off = window.cmddeck.onFocusSearch(() => { setPaletteOpen(true); });
+    const onKey = (e: KeyboardEvent): void => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => { off(); window.removeEventListener("keydown", onKey); };
+  }, []);
+
+  // flash 自动消失
+  useEffect(() => {
+    if (flash === null) return;
+    const timer = setTimeout(() => { setFlash(null); }, 1800);
+    return () => { clearTimeout(timer); };
+  }, [flash]);
+
+  const commandId = selected === null ? null : selected.split("/")[0] ?? null;
+  const command = useMemo(
+    () => (commandId === null ? undefined : data.commands.find((c) => c.id === commandId)),
+    [commandId, data.commands],
+  );
+
+  /** 配置 tab 的数据：profile.files（只读）+ 命令级 configFiles（带备注、可增删） */
+  const reloadFiles = useCallback(async (): Promise<void> => {
+    if (commandId === null) return;
+    try {
+      const r = await rpc.getCommand(commandId);
+      setConfigFiles(r.files);
+      setActiveFile((prev) => (prev !== null && r.files.some((f) => f.path === prev) ? prev : null));
+    } catch {
+      setConfigFiles([]);
+    }
+  }, [commandId]);
+
+  useEffect(() => {
+    if (tab !== "config") return;
+    void reloadFiles();
+  }, [tab, reloadFiles, data.mtime]);
+
+  /** 写回命令级 configFiles：只带 id + configFiles，其他字段由 writeFields 原样保留 */
+  const saveConfigFiles = useCallback(async (next: Array<{ path: string; note: string | null }>): Promise<void> => {
+    if (commandId === null) return;
+    setError(null);
+    try {
+      await rpc.upsertCommand({ id: commandId, configFiles: next }, data.mtime);
+      await refresh();
+      await reloadFiles();
+    } catch (err) {
+      setError(errText(err));
+    }
+  }, [commandId, data.mtime, refresh, reloadFiles]);
 
   const startSupervisor = useCallback(async (): Promise<void> => {
     setSupBusy(true);
@@ -185,40 +238,6 @@ export default function App() {
     }
   }, [refresh]);
 
-  // Cmd+K：托盘菜单与快捷键都走这个面板
-  useEffect(() => {
-    const off = window.cmddeck.onFocusSearch(() => { setPaletteOpen(true); });
-    const onKey = (e: KeyboardEvent): void => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        setPaletteOpen((v) => !v);
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => { off(); window.removeEventListener("keydown", onKey); };
-  }, []);
-
-  const commandId = selected === null ? null : selected.split("/")[0] ?? null;
-  const command = useMemo(
-    () => (commandId === null ? undefined : data.commands.find((c) => c.id === commandId)),
-    [commandId, data.commands],
-  );
-
-  // 配置 tab 要按 profile.files 出子 tab；路径解析由 supervisor 统一算（与写白名单同一套规则）
-  useEffect(() => {
-    if (tab !== "config" || commandId === null) return;
-    let alive = true;
-    void rpc
-      .getCommand(commandId)
-      .then((r) => {
-        if (!alive) return;
-        setFiles(r.files);
-        setActiveFile((prev) => (prev !== null && r.files.includes(prev) ? prev : r.files[0] ?? null));
-      })
-      .catch(() => { if (alive) setFiles([]); });
-    return () => { alive = false; };
-  }, [tab, commandId, data.mtime]);
-
   const act = useCallback(async (method: string, id: string): Promise<void> => {
     setBusy(id);
     setError(null);
@@ -232,7 +251,7 @@ export default function App() {
     }
   }, [refresh]);
 
-  /** 分组树：先按配置里 groups 的顺序，再把配置外的分组（防手写遗漏）补在后面 */
+  /** 分组树：先按配置里 groups 的顺序，再把配置外的分组补在后面 */
   const tree = useMemo(() => {
     const byGroup = new Map<string, CommandInfo[]>();
     for (const c of data.commands) {
@@ -242,8 +261,7 @@ export default function App() {
     }
     const known = data.groups.map((g) => g.id);
     const extra = [...byGroup.keys()].filter((k) => k !== "" && !known.includes(k));
-    const order = [...known, ...extra];
-    const sections = order.map((gid) => ({
+    const sections = [...known, ...extra].map((gid) => ({
       id: gid,
       name: data.groups.find((g) => g.id === gid)?.name ?? gid,
       commands: byGroup.get(gid) ?? [],
@@ -280,6 +298,96 @@ export default function App() {
     }
   }
 
+  // ===== 分组 CRUD =====
+
+  async function createGroup(): Promise<void> {
+    const id = window.prompt("新分组 id（字母/数字/短横线）：");
+    if (id === null || id.trim() === "") return;
+    const name = window.prompt("分组显示名：", id.trim()) ?? id.trim();
+    try {
+      await rpc.upsertGroup({ id: id.trim(), name }, data.mtime);
+      setGroupMenu(null);
+      await refresh();
+    } catch (err) {
+      setError(errText(err));
+    }
+  }
+
+  async function renameGroup(id: string, current: string): Promise<void> {
+    const name = window.prompt("新的显示名：", current);
+    if (name === null || name.trim() === "") return;
+    try {
+      await rpc.upsertGroup({ id, name: name.trim() }, data.mtime);
+      setGroupMenu(null);
+      await refresh();
+    } catch (err) {
+      setError(errText(err));
+    }
+  }
+
+  async function deleteGroup(id: string): Promise<void> {
+    if (!window.confirm(`删除分组 ${id}？组内命令不会被删，只会变成未分组。`)) return;
+    try {
+      await rpc.deleteGroup(id, data.mtime);
+      setGroupMenu(null);
+      await refresh();
+    } catch (err) {
+      setError(errText(err));
+    }
+  }
+
+  // ===== 配置文件 =====
+
+  async function addConfigFile(): Promise<void> {
+    const path = window.prompt("配置文件路径（相对 cwd、绝对路径或 ~/x 都行）：");
+    if (path === null || path.trim() === "") return;
+    const existing = configFiles.filter((f) => f.from === "command").map((f) => ({ path: f.path, note: f.note }));
+    await saveConfigFiles([...existing, { path: path.trim(), note: null }]);
+    setFlash("已添加配置文件");
+  }
+
+  async function removeConfigFile(path: string): Promise<void> {
+    if (!window.confirm(`把 ${path} 从这条命令的配置文件列表里移除？（只是取消登记，不动磁盘文件）`)) return;
+    const existing = configFiles
+      .filter((f) => f.from === "command" && f.path !== path)
+      .map((f) => ({ path: f.path, note: f.note }));
+    await saveConfigFiles(existing);
+    setActiveFile((prev) => (prev === path ? null : prev));
+  }
+
+  async function saveFileNote(path: string, note: string): Promise<void> {
+    const current = configFiles.find((f) => f.path === path);
+    if (current === undefined || current.note === note) return;
+    const next = configFiles
+      .filter((f) => f.from === "command")
+      .map((f) => ({ path: f.path, note: f.path === path ? note : f.note }));
+    await saveConfigFiles(next);
+  }
+
+  // ===== 日志 =====
+
+  async function clearLog(): Promise<void> {
+    if (selected === null) return;
+    if (!window.confirm("清空这条实例的日志文件？")) return;
+    setError(null);
+    try {
+      await rpc.clearLog(selected);
+      setLog("");
+      setFlash("日志已清空");
+    } catch (err) {
+      setError(errText(err));
+    }
+  }
+
+  async function copyCommand(text: string): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(text);
+      setFlash("命令已复制");
+    } catch (err) {
+      setError(`复制失败：${errText(err)}`);
+    }
+  }
+
   return (
     <div className="app">
       <header className="titlebar">
@@ -291,7 +399,7 @@ export default function App() {
         </span>
         {status !== "connected" && (
           <button
-            className="mini"
+            className="btn sm"
             disabled={supBusy || sup?.starting === true}
             onClick={() => { void startSupervisor(); }}
             title={sup?.logFile ?? undefined}
@@ -300,13 +408,14 @@ export default function App() {
           </button>
         )}
         {status === "connected" && sup?.managedPid != null && (
-          <button className="mini" disabled={supBusy} onClick={() => { void stopSupervisor(); }}>
+          <button className="btn sm" disabled={supBusy} onClick={() => { void stopSupervisor(); }}>
             停止 supervisor
           </button>
         )}
         <span className="spacer" />
-        <button className="mini" onClick={() => { setPaletteOpen(true); }} title="Cmd+K">搜索</button>
-        <button className="mini" onClick={() => { setEditing(null); }}>新建命令</button>
+        {flash !== null && <span className="flash">{flash}</span>}
+        <button className="btn sm ghost" onClick={() => { setPaletteOpen(true); }} title="Cmd+K">搜索</button>
+        <button className="btn sm" onClick={() => { setEditing(null); }}>新建命令</button>
       </header>
 
       {data.configError !== null && (
@@ -329,11 +438,24 @@ export default function App() {
                 <span className="group-name">{section.name}</span>
                 {section.isGroup && (
                   <>
-                    <button className="mini" onClick={() => { void rpc.startGroup(section.id).then(refresh).catch((e: unknown) => { setError(errText(e)); }); }}>起</button>
-                    <button className="mini" onClick={() => { void rpc.stopGroup(section.id).then(refresh).catch((e: unknown) => { setError(errText(e)); }); }}>停</button>
+                    <button className="mini" title="启动整组" onClick={() => { void rpc.startGroup(section.id).then(refresh).catch((e: unknown) => { setError(errText(e)); }); }}>起</button>
+                    <button className="mini" title="停止整组" onClick={() => { void rpc.stopGroup(section.id).then(refresh).catch((e: unknown) => { setError(errText(e)); }); }}>停</button>
+                    <button
+                      className="mini"
+                      title="分组操作"
+                      onClick={() => { setGroupMenu((prev) => (prev === section.id ? null : section.id)); }}
+                    >
+                      ⋯
+                    </button>
                   </>
                 )}
               </div>
+              {groupMenu === section.id && section.isGroup && (
+                <div className="group-menu">
+                  <button className="btn sm" onClick={() => { void renameGroup(section.id, section.name); }}>重命名</button>
+                  <button className="btn sm danger" onClick={() => { void deleteGroup(section.id); }}>删除分组</button>
+                </div>
+              )}
               {!collapsed.has(section.id) && section.commands.map((cmd) =>
                 cmd.profiles.map((profile) => {
                   const iid = `${cmd.id}/${profile}`;
@@ -343,6 +465,12 @@ export default function App() {
                       key={iid}
                       className={`row ${selected === iid ? "active" : ""}`}
                       onClick={() => { setSelected(iid); setEditing(undefined); }}
+                      onContextMenu={(e) => {
+                        // 右键直接复制命令：从列表拿命令比去详情页翻更快
+                        e.preventDefault();
+                        void copyCommand(cmd.cmd);
+                      }}
+                      title={`${cmd.cmd}\n（右键复制命令）`}
                     >
                       <span className={`dot ${stateTone(st)}`} />
                       <span className="row-name">{cmd.name}</span>
@@ -354,6 +482,7 @@ export default function App() {
               )}
             </div>
           ))}
+          <button className="btn sm ghost group-add" onClick={() => { void createGroup(); }}>+ 新建分组</button>
         </aside>
 
         <main className="detail">
@@ -376,6 +505,7 @@ export default function App() {
                   <button disabled={busyOrIdle} onClick={() => void act("instances.restart", selected)}>重启</button>
                   <button disabled={busyOrIdle} onClick={() => void act("instances.stop", selected)}>停止</button>
                   <span className="sep" />
+                  <button className="ghost" onClick={() => { if (command !== undefined) void copyCommand(command.cmd); }}>复制命令</button>
                   <button className="ghost" onClick={() => { setEditing(commandId); }}>编辑命令</button>
                   <button className="danger" onClick={() => { if (commandId !== null) void removeCommand(commandId); }}>删除</button>
                 </div>
@@ -408,33 +538,62 @@ export default function App() {
 
               {tab === "config" && (
                 <div className="pane fill">
-                  {files.length === 0 ? (
+                  {configFiles.length === 0 ? (
                     <p className="empty">
-                      这条命令没有在 <code>profiles[].files</code> 里登记配置文件。
+                      还没有配置文件。点下面「添加配置文件」指定一个路径，
+                      或者在这条命令的 <code>profiles[].files</code> 里登记。
                     </p>
                   ) : (
-                    <>
-                      <div className="subtabs">
-                        {files.map((f) => (
+                    <div className="cfglist">
+                      {configFiles.map((f) => (
+                        <div
+                          key={f.path}
+                          className={`cfgrow ${activeFile === f.path ? "active" : ""}`}
+                          onClick={() => { setActiveFile(f.path); }}
+                        >
+                          <span className="cfg-name">{f.path.split("/").pop()}</span>
+                          <span className="cfg-path" title={f.path}>{f.path}</span>
+                          {f.from === "command" ? (
+                            <input
+                              className="cfg-note"
+                              defaultValue={f.note ?? ""}
+                              placeholder="备注…"
+                              onClick={(e) => { e.stopPropagation(); }}
+                              onBlur={(e) => { void saveFileNote(f.path, e.target.value); }}
+                            />
+                          ) : (
+                            <span className="cfg-note ro">来自 profile.files</span>
+                          )}
                           <button
-                            key={f}
-                            className={`subtab ${activeFile === f ? "active" : ""}`}
-                            onClick={() => { setActiveFile(f); }}
-                            title={f}
+                            className="btn sm"
+                            onClick={(e) => { e.stopPropagation(); setActiveFile(f.path); }}
                           >
-                            {f.split("/").pop()}
+                            编辑
                           </button>
-                        ))}
-                      </div>
-                      {activeFile !== null && (
-                        <FileEditor
-                          key={activeFile}
-                          path={activeFile}
-                          instanceRunning={sel?.state === "running"}
-                          onRequestRestart={() => { void act("instances.restart", selected); }}
-                        />
-                      )}
-                    </>
+                          {f.from === "command" && (
+                            <button
+                              className="btn sm danger"
+                              onClick={(e) => { e.stopPropagation(); void removeConfigFile(f.path); }}
+                            >
+                              移除
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <div className="cfg-actions">
+                    <button className="btn sm" onClick={() => { void addConfigFile(); }}>+ 添加配置文件</button>
+                  </div>
+                  {activeFile !== null ? (
+                    <FileEditor
+                      key={activeFile}
+                      path={activeFile}
+                      instanceRunning={sel?.state === "running"}
+                      onRequestRestart={() => { void act("instances.restart", selected); }}
+                    />
+                  ) : (
+                    <p className="empty">选一个文件开始编辑。</p>
                   )}
                 </div>
               )}
@@ -453,9 +612,16 @@ export default function App() {
               )}
 
               {tab === "log" && (
-                <pre className="log" ref={(el) => { if (el !== null) el.scrollTop = el.scrollHeight; }}>
-                  {log === "" ? "（暂无日志）" : log}
-                </pre>
+                <>
+                  <div className="log-bar">
+                    <span className="hint">共 {log.length} 字符</span>
+                    <span className="spacer" />
+                    <button className="btn sm" onClick={() => { void clearLog(); }}>清空日志</button>
+                  </div>
+                  <pre className="log" ref={(el) => { if (el !== null) el.scrollTop = el.scrollHeight; }}>
+                    {log === "" ? "（暂无日志）" : log}
+                  </pre>
+                </>
               )}
             </>
           )}

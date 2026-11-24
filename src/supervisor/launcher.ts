@@ -3,7 +3,7 @@ import type { ChildProcess } from "node:child_process";
 import { closeSync, fstatSync, mkdirSync, openSync, readSync, statSync, watch } from "node:fs";
 import type { FSWatcher } from "node:fs";
 import { constants } from "node:os";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import * as pty from "node-pty";
 import { groupAlive, matchesIdentity } from "./identity.ts";
 
@@ -50,6 +50,41 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
 }
 
+/** 文件存在且带任一执行位 */
+function isExecutableFile(p: string): boolean {
+  try {
+    const st = statSync(p);
+    return st.isFile() && (st.mode & 0o111) !== 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 裸命令名在 PATH 里找不到、但 cwd 下有同名可执行文件时，给出明确提示。
+ *
+ * 真实踩坑：frp 解压在 ~/Works/Frp/ 里，配置写 `frpc -c frpc.toml`——shell 只报
+ * `command not found`，用户很难意识到要写 `./frpc`。
+ * 只在「cwd 下确实有同名可执行文件」时才报错：alias / shell 函数这类 PATH 外的东西不会误伤。
+ */
+function assertCommandResolvable(spec: LaunchSpec): void {
+  // argv 的最后一环是交给 shell 的整条命令串
+  const commandString = spec.argv[spec.argv.length - 1];
+  if (typeof commandString !== "string") return;
+  const first = commandString.trim().split(/\s+/)[0] ?? "";
+  // 只检查裸命令名：带路径、变量、重定向、管道的都交给 shell 自己报
+  if (first === "" || first.includes("/") || /[|&;<>()$`*?[\]{}~'"]/.test(first)) return;
+
+  const dirs = (spec.env.PATH ?? process.env.PATH ?? "").split(":").filter((d) => d !== "");
+  if (dirs.some((dir) => isExecutableFile(join(dir, first)))) return;
+
+  if (isExecutableFile(join(spec.cwd, first))) {
+    throw new Error(
+      `命令 ${first} 不在 PATH 里，但当前目录下有可执行的 ./${first}；把命令改成 ./${first} … 再试`,
+    );
+  }
+}
+
 /**
  * 启动前的环境校验。
  *
@@ -57,19 +92,20 @@ function sleep(ms: number): Promise<void> {
  * （连 "no such file or directory" 都不打印），界面上只剩「已崩溃 / 退出码 1 / 日志空白」，
  * 完全没法定位。这里提前拦一道，把原因写成人能读懂的一句话。
  */
-function assertLaunchable(cwd: string): void {
+function assertLaunchable(spec: LaunchSpec): void {
   let st;
   try {
-    st = statSync(cwd);
+    st = statSync(spec.cwd);
   } catch {
-    throw new Error(`工作目录不存在：${cwd}`);
+    throw new Error(`工作目录不存在：${spec.cwd}`);
   }
-  if (!st.isDirectory()) throw new Error(`工作目录不是目录：${cwd}`);
+  if (!st.isDirectory()) throw new Error(`工作目录不是目录：${spec.cwd}`);
+  assertCommandResolvable(spec);
 }
 
 /** 起一个进程；io 决定用 PTY 还是 fd 直连（两者的 pid/pgid 都是「自己就是组长」） */
 export function launch(spec: LaunchSpec): Launched {
-  assertLaunchable(spec.cwd);
+  assertLaunchable(spec);
   return spec.io === "pipe" ? launchPipe(spec) : launchPty(spec);
 }
 

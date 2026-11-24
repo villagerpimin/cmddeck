@@ -169,7 +169,27 @@ export class InstanceLogger {
     return this.degradedFlag;
   }
 
-  /** 关流；已写的字节保证落盘 */
+  /**
+   * 清空日志文件。
+   *
+   * 写流是 `flags: "a"` 打开的：截断后下一次写入自然落在文件头，不会留下空洞，
+   * 所以正在跑的实例也能安全清空。环形缓冲必须一起清，否则 logs.tail 还能读到「已删掉」的内容。
+   */
+  clear(): void {
+    this.pending = [];
+    this.ring = [];
+    this.written = 0;
+    try {
+      truncateSync(this.filePath, 0);
+    } catch (err) {
+      // 文件不存在等于已经是空的；其他错误要留痕，否则用户以为清了其实没清
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+        this.degradedFlag = true;
+        console.warn(`[logger] 清空日志失败（${this.filePath}）：${(err as Error).message}`);
+      }
+    }
+  }
+
   async close(): Promise<void> {
     const stream = this.stream;
     this.stream = null;

@@ -101,7 +101,17 @@ node src/cli/main.ts install
 npm run supervisor            # 或者前台跑一个
 ```
 
-界面分四栏 tab：**概览**（状态/pid/健康/运行时长）、**配置**（按 `profiles[].files` 出子 tab，CodeMirror 编辑，外部改动会提示冲突）、**备注**（Markdown，双击编辑，`[[id]]` 跳转）、**日志**（增量流）。
+界面分四栏 tab：
+
+- **概览**：状态 / pid / 健康 / 运行时长；右侧是启动（主按钮）、重启、停止、复制命令、编辑、删除。
+- **配置**：列出这条命令的配置文件（`profiles[].files` 与命令级 `configFiles`）。
+  「添加配置文件」可以指定任意路径（相对 cwd、绝对路径、`~/x` 都行），每条能写一句备注；
+  点「编辑」在 CodeMirror 里改内容，外部改动会提示冲突。
+- **备注**：这条命令的 Markdown 备注，双击编辑，`[[id]]` 可跳转到别的命令。
+- **日志**：增量流；右上「清空日志」截断文件（进程还在跑也能清，append 模式不会留空洞）。
+
+左侧列表右键命令即复制（顶部会闪一下「命令已复制」）。
+分组可新建 / 重命名 / 删除：组头「⋯」打开操作，侧栏底部「+ 新建分组」。
 `Cmd+K` 打开命令面板；配置保存后若实例在跑，会提示「需要重启才生效」。
 
 ## 命令行（cmddeckctl）
@@ -135,17 +145,18 @@ node src/cli/main.ts uninstall
 - **文件写入白名单**：只允许写各 profile 的 `files[]` 与 `notesFile`；越界路径**读**可以，**写**一律拒绝。
 - **路径支持 `~`**：`cwd`、`profiles[].files`、`notesFile` 里的 `~/x` 都会展开成家目录；相对路径按 `commands.yaml` 所在目录解析。
 - **起不来时给原因**：`cwd` 不存在 / 不是目录时启动前就拦下，实例标记 `failed` 并写明原因（pty 自己只会静默 exit 1、零输出，界面会是一片空白）。
+- **命令名解析诊断**：裸命令名不在 PATH 里、但 cwd 下有同名可执行文件时，启动前直接提示「改成 ./x」——`frpc -c frpc.toml` 这类写法常见于解压即用的二进制。
+- **可写路径来自显式登记**：`profiles[].files` 与命令级 `configFiles` 一起构成写白名单；后者是用户在界面里手动添加的路径。
 
 ## 开发
 
 ```bash
-npm test          # 235 条测试（supervisor / 配置读写 / GUI bridge / 进程拉起 / 纯函数）
+npm test          # 239 条测试（supervisor / 配置读写 / GUI bridge / 进程拉起 / 纯函数）
 npm run typecheck # supervisor 与 app 两套 tsconfig
 ./scripts/acceptance.sh   # 端到端验收：真启停一个实例、检查无残留进程组
 ```
 
 ## 里程碑
-
 | 阶段 | 状态 |
 |---|---|
 | M0 仓库骨架 | ✅ |

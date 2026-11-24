@@ -42,6 +42,12 @@ const profileSchema = z.looseObject({
   files: z.array(z.string()).default([]),
 });
 
+/** 用户手动登记的配置文件：路径 + 一句备注，写在命令级（不属于某个 profile） */
+const configFileSchema = z.looseObject({
+  path: z.string().min(1),
+  note: z.string().nullable().default(null),
+});
+
 const commandSchema = z.looseObject({
   id: z.string().min(1),
   name: z.string().optional(),
@@ -58,6 +64,8 @@ const commandSchema = z.looseObject({
   io: z.enum(["pty", "pipe"]).default("pty"),
   maxStartWaitMs: z.number().int().min(0).default(30000),
   notesFile: z.string().nullable().default(null),
+  /** 用户手动登记、可在界面里编辑的配置文件（路径相对 cwd 或绝对，支持 ~） */
+  configFiles: z.array(configFileSchema).default([]),
   profiles: z.array(profileSchema).default([]),
 });
 

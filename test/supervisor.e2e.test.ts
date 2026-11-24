@@ -278,7 +278,7 @@ test("commands.list 返回命令与 profile", async () => {
   try {
     const r = await cli.request<any>("commands.list");
     assert.deepEqual(r.commands,
-      [{ id: "sleeper", name: "sleeper", profiles: ["default"], group: null, io: "pty" }]);
+      [{ id: "sleeper", name: "sleeper", profiles: ["default"], group: null, io: "pty", cmd: "sleep 30", cwd: "/tmp" }]);
   } finally { await stop(); }
 });
 test("defaults.env 与 {env:NAME} 在真实启动里都生效", async () => {
@@ -478,5 +478,27 @@ test("cwd 不存在：启动抛可读错误，状态落 failed 而不是卡在 s
     const st = await cli.request<any>("instances.status", { instanceId: "bad/default" });
     assert.equal(st.state, "failed");
     assert.match(String(st.lastError), /工作目录不存在/);
+  } finally { await stop(); }
+});
+
+test("logs.clear 清空日志文件，之后进程继续写也不留空洞", async () => {
+  const logHome = await mkTmpDir();
+  // sleep 2 是为了留出「清空」的时间窗口：命令跑完就没有新写入了，测不出截断后能否续写
+  const home = await mkTmpHome({ commands: [{ id: "e", name: "e", cmd: "echo one; sleep 2; echo two", cwd: "/tmp" }] });
+  const { cli, stop } = await startSupervisor(home, { CMDECK_LOG_HOME: logHome });
+  const logFile = join(logHome, "e", "default.log");
+  try {
+    await cli.request("instances.start", { instanceId: "e/default" });
+    await waitFor(() => existsSync(logFile), 3000, "日志文件创建");
+    await waitFor(async () => (await readFile(logFile, "utf8")).includes("one"), 3000, "写入第一行");
+
+    await cli.request("logs.clear", { instanceId: "e/default" });
+    assert.equal(await readFile(logFile, "utf8"), "");
+
+    // append 模式：截断后的新写入落在文件头，不会留下空洞
+    await waitFor(async () => (await readFile(logFile, "utf8")).includes("two"), 6000, "清空后继续写入");
+    const text = await readFile(logFile, "utf8");
+    assert.match(text, /two/);
+    assert.doesNotMatch(text, /one/);
   } finally { await stop(); }
 });
