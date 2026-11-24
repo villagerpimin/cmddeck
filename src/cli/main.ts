@@ -1,4 +1,7 @@
+import { readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { parse as parseYaml } from "yaml";
 import { dataHome } from "../shared/home.ts";
 import { RpcClient } from "../supervisor/ipc.ts";
 import { install, plistPath, uninstall } from "../supervisor/launchd.ts";
@@ -20,7 +23,24 @@ const USAGE = `用法：cmddeckctl <子命令> [参数]
   logs <instanceId> [--follow]   打印日志尾部；--follow 持续输出新日志
   install [--dry-run]            注册到 launchd（登录后自动运行）；--dry-run 只打印 plist
   uninstall                      从 launchd 移除
+  add <file.yaml|->              把命令片段（YAML/JSON）写入 commands.upsert；- 表示读 stdin
+  group-start <groupId>          按分组顺序启动整组（dependsOn 会先等依赖进入 running）
+  group-stop <groupId>           按依赖逆序停止整组
 `;
+
+/** 全部子命令：白名单集中在这里，新增子命令只改这一处 */
+const WRITE_COMMANDS = [
+  "list",
+  "start",
+  "stop",
+  "restart",
+  "logs",
+  "install",
+  "uninstall",
+  "add",
+  "group-start",
+  "group-stop",
+];
 
 function stdout(text: string): void {
   process.stdout.write(text);
@@ -100,6 +120,50 @@ async function printUninstall(): Promise<number> {
   return 0;
 }
 
+/** 判断是不是普通映射：片段必须是映射，标量/数组一律算非法输入 */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * 读命令片段：文件路径或 `-`（stdin），YAML/JSON 都收。
+ * 允许两种形状：裸命令映射，或 `{ command: {...} }`（方便直接粘实验数据）。
+ */
+async function readCommandFragment(source: string): Promise<Record<string, unknown>> {
+  const text = source === "-" ? readFileSync(0, "utf8") : await readFile(source, "utf8");
+  const raw: unknown = parseYaml(text);
+  const candidate = isRecord(raw) && isRecord(raw.command) ? raw.command : raw;
+  if (!isRecord(candidate)) throw new Error("片段必须是一个命令映射");
+  if (typeof candidate.id !== "string" || candidate.id === "") throw new Error("片段里缺少 id");
+  return candidate;
+}
+
+/** add：片段已校验过，这里只负责转发与回报 */
+async function printAdd(cli: RpcClient, fragment: Record<string, unknown>): Promise<number> {
+  await cli.request("commands.upsert", { command: fragment });
+  stdout(`已保存 ${String(fragment.id)}\n`);
+  return 0;
+}
+
+/** group-start：有失败条目就以 1 退出，逐条打到 stderr（UI 之外也要能看见为什么失败） */
+async function printGroupStart(cli: RpcClient, groupId: string): Promise<number> {
+  const result = await cli.request<{
+    started?: string[];
+    failed?: Array<{ id: string; error: string }>;
+  }>("groups.start", { groupId });
+  for (const id of result?.started ?? []) stdout(`已启动 ${id}\n`);
+  const failed = result?.failed ?? [];
+  for (const item of failed) stderr(`启动失败 ${item.id}：${item.error}\n`);
+  return failed.length > 0 ? 1 : 0;
+}
+
+/** group-stop：整组按依赖逆序停 */
+async function printGroupStop(cli: RpcClient, groupId: string): Promise<number> {
+  await cli.request("groups.stop", { groupId });
+  stdout(`已停止分组 ${groupId}\n`);
+  return 0;
+}
+
 /**
  * cmddeckctl 入口。纯函数：只返回退出码，不调用 process.exit，方便测试直接调用。
  *
@@ -118,7 +182,7 @@ export async function runCli(
     stdout(USAGE);
     return 2;
   }
-  if (!["list", "start", "stop", "restart", "logs", "install", "uninstall"].includes(command)) {
+  if (!WRITE_COMMANDS.includes(command)) {
     stderr(`未知子命令：${command}\n`);
     stdout(USAGE);
     return 2;
@@ -138,9 +202,20 @@ export async function runCli(
   }
 
   if (command !== "list" && instanceId === undefined) {
-    stderr(`缺少 instanceId\n`);
+    stderr(`缺少参数（instanceId / groupId / 文件名）\n`);
     stdout(USAGE);
     return 2;
+  }
+
+  // add 的片段先读出来校验：片段本身不合法就不必去打扰 supervisor
+  let fragment: Record<string, unknown> | undefined;
+  if (command === "add") {
+    try {
+      fragment = await readCommandFragment(instanceId as string);
+    } catch (err) {
+      stderr(`片段无效：${err instanceof Error ? err.message : String(err)}\n`);
+      return 2;
+    }
   }
 
   const sockPath = join(dataHome(), "supervisor.sock");
@@ -178,6 +253,12 @@ export async function runCli(
         return 0;
       case "logs":
         return await printLogs(cli, instanceId as string, flags.has("--follow"));
+      case "add":
+        return await printAdd(cli, fragment as Record<string, unknown>);
+      case "group-start":
+        return await printGroupStart(cli, instanceId as string);
+      case "group-stop":
+        return await printGroupStop(cli, instanceId as string);
       default:
         // 上面的白名单已经挡过，这里不可达
         stderr(`未知子命令：${command}\n`);
