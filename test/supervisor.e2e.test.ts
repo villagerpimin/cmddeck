@@ -87,7 +87,7 @@ test("SIGTERM 不写 desiredState：停进程但意图保留", async () => {
     assert.equal(pgrepGroup(st.pgid).length, 0);
   } finally { await stop(); }
 });
-test("kill -9 supervisor 后重启：running 记录被标 crashed 且 pid 清空", async () => {
+test("kill -9 supervisor 后重启：pty 实例被重启，旧组消失、新 pid 不同", async () => {
   const home = await mkTmpHome({ commands: [{ id: "a", name: "a", cmd: "sleep 300", cwd: "/tmp" }] });
   const first = await startSupervisor(home);
   let pid = 0;
@@ -104,12 +104,15 @@ test("kill -9 supervisor 后重启：running 记录被标 crashed 且 pid 清空
   const second = await startSupervisor(home);
   try {
     const st = await second.cli.request<any>("instances.status", { instanceId: "a/default" });
-    assert.equal(st.state, "crashed");
-    assert.equal(st.pid, null);
+    // pty 的 master 随 supervisor 一起没了：旧组必须被回收后再起新的
+    assert.equal(st.state, "running");
     assert.equal(st.desiredState, "running");
+    assert.notEqual(st.pid, pid);                          // 新 pid
+    assert.equal(pgrepGroup(pid).length, 0);               // 旧组已消失
+    assert.equal(pgrepGroup(st.pgid).length, 1);           // 新组只有一份
   } finally { await second.stop(); }
 });
-test("优雅 SIGTERM 停机后重启：desiredState=running 的记录被标 crashed", async () => {
+test("优雅 SIGTERM 停机后重启：desiredState=running 的实例被自动恢复", async () => {
   const home = await mkTmpHome({ commands: [{ id: "a", name: "a", cmd: "sleep 300", cwd: "/tmp" }] });
   const first = await startSupervisor(home);
   let pid = 0;
@@ -129,10 +132,11 @@ test("优雅 SIGTERM 停机后重启：desiredState=running 的记录被标 cras
   const second = await startSupervisor(home);
   try {
     const st = await second.cli.request<any>("instances.status", { instanceId: "a/default" });
-    // 这条是 desiredState 判据的唯一证伪点：若按 state 判，这里会得到 stopped
-    assert.equal(st.state, "crashed");
-    assert.equal(st.pid, null);
+    // 这条是 desiredState 判据的证伪点：若按 state 判（停机后是 stopped），这里就不会恢复
+    assert.equal(st.state, "running");
     assert.equal(st.desiredState, "running");
+    assert.notEqual(st.pid, pid);                          // 确实重新起了一份
+    assert.equal(pgrepGroup(st.pgid).length, 1);
   } finally { await second.stop(); }
 });
 test("用户 stop 后重启：记录保持 stopped，不被误标 crashed", async () => {
@@ -163,7 +167,7 @@ test("实例输出经 IPC 推给订阅者，logs.tail 能读到历史", async ()
     assert.ok(tail.offset > 0);
   } finally { await stop(); }
 });
-test("检测到残留进程组：保留 pid/pgid 标 crashed、拒绝 start、不杀那组进程", async () => {
+test("残留进程组（身份匹配）：旧组被回收，新实例启动，只剩一份", async () => {
   const home = await mkTmpHome({ commands: [{ id: "a", name: "a", cmd: "sleep 300", cwd: "/tmp" }] });
   // 手工造一个「上个 supervisor 留下但没死」的进程组，并伪造 state.json 指向它
   const orphan = spawn("/bin/sleep", ["300"], { detached: true, stdio: "ignore" });
@@ -178,20 +182,19 @@ test("检测到残留进程组：保留 pid/pgid 标 crashed、拒绝 start、�
     const { cli, stop } = await startSupervisor(home);
     try {
       const st = await cli.request<any>("instances.status", { instanceId: "a/default" });
-      assert.equal(st.state, "crashed");
-      assert.equal(st.pid, orphan.pid);                    // 保留，没被清空
-      assert.match(st.lastError ?? "", /残留进程组/);
-      await assert.rejects(cli.request("instances.start", { instanceId: "a/default" }), /残留进程组/);
-      assert.equal(pgrepGroup(orphan.pid!).length, 1);      // 那组进程还在，M1a 没杀它
-    } finally { await stop(); }                       // 关机流程不得杀掉不归自己管的组
-    assert.equal(pgrepGroup(orphan.pid!).length, 1);  // 关机之后那组进程仍然活着
+      // M1b：pty 的旧 master 已随 supervisor 失效，旧组必须被回收后重新启动
+      assert.equal(st.state, "running");
+      assert.notEqual(st.pid, orphan.pid);
+      assert.equal(pgrepGroup(orphan.pid!).length, 0);     // 旧组已经被收掉
+      assert.equal(pgrepGroup(st.pgid).length, 1);         // 同一 profile 只有一份
+    } finally { await stop(); }
   } finally {
     if (groupAlive(orphan.pid!)) killGroup(orphan.pid!, "SIGKILL");
   }
 });
-test("组长已退出但进程组还活着：仍然拒绝 start", async () => {
+test("组长已退出但进程组还活着：旧组也被回收再启动（不产生第二份）", async () => {
   const home = await mkTmpHome({ commands: [{ id: "a", name: "a", cmd: "sleep 300", cwd: "/tmp" }] });
-  // 造一个「组长马上退出、子进程留在组里」的进程组
+  // 造一个「组长马上退出、子进程留在组里」的进程组：身份校验会因为这个而失败
   const leader = spawn("/bin/sh", ["-c", "sleep 300 & exit 0"], { detached: true, stdio: "ignore" });
   const startTime = processIdentity(leader.pid!)!.startTime;
   await new Promise<void>((r) => leader.on("close", () => r()));
@@ -206,18 +209,16 @@ test("组长已退出但进程组还活着：仍然拒绝 start", async () => {
     const { cli, stop } = await startSupervisor(home);
     try {
       const st = await cli.request<any>("instances.status", { instanceId: "a/default" });
-      assert.equal(st.state, "crashed");
-      assert.equal(st.pgid, leader.pid);                 // 组长死了但组还在 → 必须保留 pgid
-      // 这条是「守卫不看组长身份」的唯一证伪点：若实现要求 matchesIdentity 为真，这里会放行
-      await assert.rejects(cli.request("instances.start", { instanceId: "a/default" }), /残留进程组/);
-      assert.equal(pgrepGroup(leader.pid!).length, 1);
+      // 证伪点：若「旧组回收」要求组长身份匹配，这里会放行 → 同一 profile 变成两份
+      assert.equal(st.state, "running");
+      assert.equal(pgrepGroup(leader.pid!).length, 0);     // 组长死了，整组仍然被收掉
+      assert.equal(pgrepGroup(st.pgid).length, 1);
     } finally { await stop(); }
-    assert.equal(pgrepGroup(leader.pid!).length, 1);      // 关机也不得杀掉它
   } finally {
     if (groupAlive(leader.pid!)) killGroup(leader.pid!, "SIGKILL");
   }
 });
-test("clearResidual 之后可以重新 start，旧进程组保持不动", async () => {
+test("desiredState=stopped 的残留组：被回收且 state.json 记录消失", async () => {
   const home = await mkTmpHome({ commands: [{ id: "a", name: "a", cmd: "sleep 300", cwd: "/tmp" }] });
   const orphan = spawn("/bin/sleep", ["300"], { detached: true, stdio: "ignore" });
   try {
@@ -225,18 +226,17 @@ test("clearResidual 之后可以重新 start，旧进程组保持不动", async 
     await writeFile(join(home, "state.json"), JSON.stringify({
       version: 1,
       instances: { "a/default": {
-        pid: orphan.pid, pgid: orphan.pid, io: "pty", desiredState: "running", state: "running",
+        pid: orphan.pid, pgid: orphan.pid, io: "pty", desiredState: "stopped", state: "running",
         startedAt: new Date().toISOString(), procStartTime: processIdentity(orphan.pid!)!.startTime,
         command: "x", logPath: null, restarts: 0, lastExit: null, lastError: null } } }));
     const { cli, stop } = await startSupervisor(home);
     try {
-      await assert.rejects(cli.request("instances.start", { instanceId: "a/default" }), /残留进程组/);
-      await cli.request("instances.clearResidual", { instanceId: "a/default" });
-      await cli.request("instances.start", { instanceId: "a/default" });
       const st = await cli.request<any>("instances.status", { instanceId: "a/default" });
-      assert.equal(st.state, "running");
-      assert.equal(groupAlive(orphan.pid!), true);         // 旧组没被动过
-      await cli.request("instances.stop", { instanceId: "a/default", force: true });
+      assert.equal(st.state, "stopped");
+      assert.equal(st.pid, null);
+      assert.equal(pgrepGroup(orphan.pid!).length, 0);     // 用户要的是停止，残留组被回收
+      const persisted = JSON.parse(await readFile(join(home, "state.json"), "utf8"));
+      assert.equal(persisted.instances["a/default"], undefined); // 回收完的记录不再留着
     } finally { await stop(); }
   } finally {
     if (groupAlive(orphan.pid!)) killGroup(orphan.pid!, "SIGKILL");
@@ -305,28 +305,47 @@ test("同一命令两个 profile：各自独立启停，日志分开", async () 
     await cli.request("instances.stop", { instanceId: "multi/b", force: true });
   } finally { await stop(); }
 });
-test("残留组上的 stop 只清追踪，不发信号，关机也不杀", async () => {
-  const home = await mkTmpHome({ commands: [{ id: "a", name: "a", cmd: "sleep 300", cwd: "/tmp" }] });
-  const orphan = spawn("/bin/sleep", ["300"], { detached: true, stdio: "ignore" });
+test("pipe 实例接管：supervisor 崩溃后子进程继续写日志，重启后 pid 不变且优雅停机不杀它", async () => {
+  const logHome = await mkTmpDir();
+  const home = await mkTmpHome({ commands: [{ id: "p", name: "p",
+    cmd: "i=0; while true; do i=$((i+1)); echo tick$i; sleep 0.2; done", cwd: "/tmp", io: "pipe" }] });
+  const log = join(logHome, "p/default.log");
+  let pid = 0;
+  const first = await startSupervisor(home, { CMDECK_LOG_HOME: logHome });
   try {
-    await waitFor(() => groupAlive(orphan.pid!), 3000);
-    await writeFile(join(home, "state.json"), JSON.stringify({
-      version: 1,
-      instances: { "a/default": {
-        pid: orphan.pid, pgid: orphan.pid, io: "pty", desiredState: "running", state: "crashed",
-        startedAt: new Date().toISOString(), procStartTime: processIdentity(orphan.pid!)!.startTime,
-        command: "x", logPath: null, restarts: 0, lastExit: null, lastError: null } } }));
-    const { cli, stop } = await startSupervisor(home);
+    await first.cli.request("instances.start", { instanceId: "p/default" });
+    pid = (await first.cli.request<any>("instances.status", { instanceId: "p/default" })).pid;
+    await waitFor(() => existsSync(log) && statSync(log).size > 0, 5000);
+    first.proc.kill("SIGKILL");                             // supervisor 崩溃
+    await new Promise<void>((r) => first.proc.on("close", () => r()));
+  } finally { await first.stop(); }
+
+  // 1. 子进程还活着，日志还在写（fd 直连，不依赖 supervisor）
+  const sizeAtCrash = statSync(log).size;
+  try {
+    assert.equal(groupAlive(pid), true);
+    await waitFor(() => statSync(log).size > sizeAtCrash, 5000, "崩溃后日志仍在增长");
+
+    // 2. 重启后按 pid + 身份 + 日志 fd 接管：pid 不变、只有一份
+    const second = await startSupervisor(home, { CMDECK_LOG_HOME: logHome });
     try {
-      await cli.request("instances.stop", { instanceId: "a/default" });   // 只清追踪，不杀
-      assert.equal(pgrepGroup(orphan.pid!).length, 1);
-      const st = await cli.request<any>("instances.status", { instanceId: "a/default" });
-      assert.equal(st.pid, null);
-      assert.match(st.lastError ?? "", /无法确认.*归属/);
-    } finally { await stop(); }
-    assert.equal(pgrepGroup(orphan.pid!).length, 1);       // 关机也不杀
+      const st = await second.cli.request<any>("instances.status", { instanceId: "p/default" });
+      assert.equal(st.state, "running");
+      assert.equal(st.pid, pid);                            // 接管而不是重启
+      // 原进程还在组里（组内还有临时的 sleep 子进程，所以不数个数）
+      assert.ok(pgrepGroup(pid).includes(String(pid)));
+    } finally { await second.stop(); }                      // 优雅停机：接管的组不归它管，不杀
+
+    // 3. 优雅停机不杀接管的组，第三次启动仍然接管到同一个 pid
+    assert.equal(groupAlive(pid), true);
+    const third = await startSupervisor(home, { CMDECK_LOG_HOME: logHome });
+    try {
+      const st = await third.cli.request<any>("instances.status", { instanceId: "p/default" });
+      assert.equal(st.pid, pid);
+      assert.equal(st.state, "running");
+    } finally { await third.stop(); }
   } finally {
-    if (groupAlive(orphan.pid!)) killGroup(orphan.pid!, "SIGKILL");
+    if (groupAlive(pid)) killGroup(pid, "SIGKILL");
   }
 });
 test("一次性命令跑完为 stopped，exitCode 为 0", async () => {
@@ -371,4 +390,34 @@ test("残留 socket 不影响后续启动", async () => {
   await writeFile(join(home, "supervisor.sock"), "stale");
   const { cli, stop } = await startSupervisor(home);
   try { assert.equal((await cli.request<any>("status.ping")).ok, true); } finally { await stop(); }
+});
+
+test("配置里删掉命令后重启：残留进程被回收，state.json 里的记录消失", async () => {
+  const logHome = await mkTmpDir();
+  const home = await mkTmpHome({ commands: [{ id: "gone", name: "gone", cmd: "sleep 300", cwd: "/tmp", io: "pipe" }] });
+  let pid = 0;
+  const first = await startSupervisor(home, { CMDECK_LOG_HOME: logHome });
+  try {
+    await first.cli.request("instances.start", { instanceId: "gone/default" });
+    pid = (await first.cli.request<any>("instances.status", { instanceId: "gone/default" })).pid;
+    await waitFor(async () => {
+      const f = JSON.parse(await readFile(join(home, "state.json"), "utf8"));
+      return f.instances["gone/default"]?.pid === pid;
+    });
+    first.proc.kill("SIGKILL");                              // pipe 子进程会活下来
+    await new Promise<void>((r) => first.proc.on("close", () => r()));
+  } finally { await first.stop(); }
+  try {
+    assert.equal(groupAlive(pid), true);                     // 前提：还有残留进程
+    // 把命令从配置里删掉
+    await writeFile(join(home, "commands.yaml"), JSON.stringify({ version: 1, commands: [] }));
+    const second = await startSupervisor(home, { CMDECK_LOG_HOME: logHome });
+    try {
+      assert.equal(pgrepGroup(pid).length, 0);               // 身份匹配 → 回收
+      const persisted = JSON.parse(await readFile(join(home, "state.json"), "utf8"));
+      assert.deepEqual(persisted.instances, {});             // 记录也消失了
+    } finally { await second.stop(); }
+  } finally {
+    if (groupAlive(pid)) killGroup(pid, "SIGKILL");
+  }
 });

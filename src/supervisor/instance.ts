@@ -39,6 +39,9 @@ export interface InstanceDeps {
 const START_ALIVE_MS = 1500;
 // spec §8.1：SIGTERM 后等 5 秒再 SIGKILL
 const STOP_GRACE_MS = 5000;
+// 接管后的存活探测窗口（spec §8.2 的 1.5 s 判活用的是同一套「先看住再报」的思路）
+const ADOPT_PROBE_MS = 1000;
+const ADOPT_PROBE_POLL_MS = 50;
 
 /** 指数退避：initialMs * 2^attempt，封顶 maxMs */
 export function nextBackoff(attempt: number, initialMs: number, maxMs: number): number {
@@ -75,10 +78,12 @@ export class Instance {
   private runId = 0;
   private listeners: StateListener[] = [];
   private dataListeners: Array<(chunk: string) => void> = [];
-  // 只认本次 launch 出来的进程组；从 prior 继承来的记录一律 false
+  // 只认本次 launch 出来的进程组；从 prior / adopt 继承来的记录一律 false
   private owned = false;
   private restartTimer: NodeJS.Timeout | null = null;
   private startedAtMs: number | null = null;
+  // 接管后的 1 s 存活探测定时器：stop/killForShutdown 必须清掉
+  private probeTimer: NodeJS.Timeout | null = null;
 
   constructor(cfg: InstanceConfig, deps: InstanceDeps) {
     this.cfg = cfg;
@@ -131,7 +136,9 @@ export class Instance {
 
   /** 停机：停进程但保留 desiredState，供下次启动恢复 */
   async killForShutdown(): Promise<void> {
-    // 继承来的残留进程组不归本 supervisor 管：整段 no-op，只把状态标成 stopped
+    // 定时器必须排在空守卫之前：接管中/退避中的实例没有 owned，早退就会漏掉定时器
+    this.clearProbe();
+    // 继承/接管的进程组不归本 supervisor 管：整段 no-op，只把状态标成 stopped
     if (!this.owned) {
       this.rec.state = "stopped";
       this.notify();
@@ -148,11 +155,33 @@ export class Instance {
 
   /** 只清 pid/pgid/procStartTime 追踪，绝不碰进程 */
   clearResidual(): void {
+    this.clearProbe();
     this.rec.pid = null;
     this.rec.pgid = null;
     this.rec.procStartTime = null;
     this.rec.state = "stopped";
     this.notify();
+  }
+
+  /**
+   * 接管一条不是本次 spawn 出来的记录（reconcile 用）。
+   * `owned` 保持 false：不归本次启动管的进程组一个信号都不发（用户 stop 也只清追踪）。
+   * 装进来之后做 1 s 存活探测：组转眼就没了就标 crashed，不能一直显示 running。
+   */
+  adopt(rec: InstanceStateRecord): void {
+    this.clearProbe();
+    this.rec = structuredClone(rec);
+    this.owned = false;
+    this.startedAtMs = null;
+    const pgid = this.rec.pgid;
+    if (pgid === null || !this.deps.groupAlive(pgid)) {
+      this.rec.state = "crashed";
+      this.notify();
+      return;
+    }
+    this.rec.state = "running";
+    this.notify();
+    this.watchAdoptedAlive(pgid);
   }
 
   state(): StateSnapshot {
@@ -334,6 +363,7 @@ export class Instance {
     try {
       // 必须排在空守卫之前：backoff 中的实例 pid 是 null，定时器到点会把它重新拉起来
       this.cancelRestart();
+      this.clearProbe();
       if (this.rec.pid === null || this.rec.pgid === null) {
         this.rec.state = "stopped";
         this.notify();
@@ -390,6 +420,33 @@ export class Instance {
       clearTimeout(this.restartTimer);
       this.restartTimer = null;
     }
+  }
+
+  /** 停掉接管后的存活探测（幂等） */
+  private clearProbe(): void {
+    if (this.probeTimer !== null) {
+      clearTimeout(this.probeTimer);
+      this.probeTimer = null;
+    }
+  }
+
+  /** 接管的 1 s 存活探测：组一消失就标 crashed 并停表；1 s 后仍在就认为接管成功 */
+  private watchAdoptedAlive(pgid: number): void {
+    const deadline = this.deps.now() + ADOPT_PROBE_MS;
+    const tick = (): void => {
+      this.probeTimer = setTimeout(() => {
+        this.probeTimer = null;
+        if (!this.deps.groupAlive(pgid)) {
+          this.rec.state = "crashed";
+          this.notify();
+          return;
+        }
+        if (this.deps.now() >= deadline) return;
+        tick();
+      }, ADOPT_PROBE_POLL_MS);
+      this.probeTimer.unref?.();
+    };
+    tick();
   }
 
   /** 读进程启动时间；读不到就 null（调用方据此退化成「只清追踪」） */

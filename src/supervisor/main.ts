@@ -3,15 +3,16 @@ import { join } from "node:path";
 import { dataHome, instanceLogPath, logHome } from "../shared/home.ts";
 import { loadConfig } from "../shared/schema.ts";
 import { buildArgv } from "../shared/template.ts";
-import type { Config, InstanceId, InstanceState, InstanceStateRecord } from "../shared/types.ts";
+import type { Config, InstanceId, InstanceState } from "../shared/types.ts";
 import { groupAlive, matchesIdentity, processIdentity } from "./identity.ts";
 import { Instance } from "./instance.ts";
 import { RpcServer } from "./ipc.ts";
 import type { RpcHandlers } from "./ipc.ts";
-import { launch, stopGroup } from "./launcher.ts";
+import { killGroup, launch, stopGroup } from "./launcher.ts";
 import { AlreadyRunningError, acquireLock } from "./lock.ts";
 import type { Lock } from "./lock.ts";
 import { InstanceLogger } from "./logger.ts";
+import { logFdMatches, reconcile } from "./reconcile.ts";
 import { StateStore } from "./state.ts";
 
 /** 对外的实例状态：全部从 Instance 现取，不另建一份（两份状态必然漂移） */
@@ -39,6 +40,11 @@ function describe(err: unknown): string {
   return err instanceof Error ? `${err.name}: ${err.message}` : String(err);
 }
 
+/** reconcile 的等待注入点：进程组回收要按 50ms 粒度轮询 */
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
+}
+
 /** 状态由 Instance 现算：state/desiredState/pid 取 state()，其余取 record() */
 export function buildStatus(inst: Instance): InstanceStatus {
   const snap = inst.state();
@@ -56,45 +62,10 @@ export function buildStatus(inst: Instance): InstanceStatus {
 }
 
 /**
- * 启动期改写：判活 → 按 desiredState 定终态。
- *
- * 判据是 desiredState 而不是 state：优雅 SIGTERM 停机后 state 已是 stopped 而
- * desiredState 仍是 running，用 state 判会让这条记录永远不被标成 crashed。
- * 判活只看「组是否还在」：命令带 & / nohup / setsid 时组长可能早退而组里子进程还活着，
- * 要求 matchesIdentity 为真会让残留守卫失效、同一 profile 起第二份。
- */
-function rewriteRecord(record: InstanceStateRecord): InstanceStateRecord {
-  const next = structuredClone(record);
-  const pgid = record.pgid;
-  const groupStillAlive = pgid !== null && Number.isInteger(pgid) && pgid > 1 && groupAlive(pgid);
-  if (groupStillAlive) {
-    // 保留 pid/pgid/procStartTime：残留守卫要靠它拦住同 profile 的第二次启动。M1a 不杀它。
-    next.state = "crashed";
-    let detail = `检测到残留进程组 pgid=${pgid}，M1a 不接管`;
-    const identityUnknown =
-      record.pid === null ||
-      record.procStartTime === null ||
-      !matchesIdentity(record.pid, { startTime: record.procStartTime });
-    if (identityUnknown) detail += "（组长已退出，无法确认归属）";
-    next.lastError = detail;
-    return next;
-  }
-  next.pid = null;
-  next.pgid = null;
-  if (record.desiredState === "running") {
-    next.state = "crashed";
-    next.lastError = next.lastError ?? "上次 supervisor 退出时该实例仍在运行（desiredState=running），M1a 不自动恢复";
-  } else {
-    next.state = "stopped";
-  }
-  return next;
-}
-
-/**
  * supervisor 主程序。
  *
  * 启动顺序不可调整：
- * loadConfig → 抢锁 → 判活改写 state → 组装 → 接线 → listen → 信号。
+ * loadConfig → 抢锁 → 读 state → 组装 → 接线 → reconcile → listen → 信号。
  * 锁必须在读 state、spawn 之前拿到；否则两个 supervisor 会读到同一份 state 并各起一份进程。
  */
 export async function main(): Promise<void> {
@@ -124,21 +95,11 @@ export async function main(): Promise<void> {
     process.exit(1);
   }
 
-  // 3. 读 state → 逐条判活改写 → 立刻落盘；改写后的记录进 priorById 供组装使用
+  // 3. 读 state。reconcile 放到实例组装好之后再跑：它要直接 adopt/start 实例
   const store = new StateStore(join(home, "state.json"));
   const loaded = await store.load();
-  const priorById = new Map<InstanceId, InstanceStateRecord>();
-  for (const [rawId, record] of Object.entries(loaded.instances)) {
-    const id = rawId as InstanceId;
-    const next = rewriteRecord(record);
-    await store.set(id, next).catch((e: unknown) => {
-      console.warn("状态落盘失败（降级，不中断进程管理）:", e);
-    });
-    priorById.set(id, next);
-  }
 
   // 4. 组装命令 × profile
-
   const instances = new Map<InstanceId, Instance>();
   const loggers = new Map<InstanceId, InstanceLogger>();
   const server = new RpcServer(buildHandlers());
@@ -162,10 +123,16 @@ export async function main(): Promise<void> {
           env: built.env,
           logPath,
           io: def.io,
-          // 传改写后的记录：state/lastError 已修正，pid/pgid 在残留分支被保留
-          prior: priorById.get(id),
+          // 不传 prior：启动期恢复全部交给 reconcile（它按记录决定 adopt / 回收 / 重启）
         },
-        { launch, stopGroup, matchesIdentity, processIdentity, groupAlive, now: Date.now },
+        {
+          launch,
+          stopGroup,
+          matchesIdentity,
+          processIdentity,
+          groupAlive,
+          now: Date.now,
+        },
       );
       instances.set(id, inst);
 
@@ -189,6 +156,29 @@ export async function main(): Promise<void> {
         });
       });
     }
+  }
+
+  // 5. 恢复：按 state.json 的 desiredState 接管 / 回收 / 重启（决策表见 reconcile.ts）
+  const reconciled = await reconcile(loaded.instances, instances, {
+    matchesIdentity,
+    logFdMatches,
+    stopGroup,
+    killGroup,
+    groupAlive,
+    sleep,
+  });
+  // 回收完的记录直接删掉：留着只会让下次启动再判一遍「已死」
+  for (const id of [...reconciled.removed, ...reconciled.cleared]) {
+    await store.delete(id).catch((e: unknown) => {
+      console.warn("状态落盘失败（降级，不中断进程管理）:", e);
+    });
+  }
+  console.log(
+    `恢复：接管 ${reconciled.adopted.length} / 重启 ${reconciled.restarted.length} / ` +
+      `回收 ${reconciled.cleared.length + reconciled.removed.length} / 孤儿 ${reconciled.orphaned.length}`,
+  );
+  for (const failure of reconciled.errors) {
+    console.warn(`恢复失败（${failure.id}）：${failure.message}`);
   }
 
   // 6. handlers 已随 server 构造注册好，这里 listen
