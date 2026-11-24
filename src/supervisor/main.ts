@@ -1,11 +1,15 @@
 import { readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { mkdir, rename, stat, writeFile } from "node:fs/promises";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { dataHome, instanceLogPath, logHome } from "../shared/home.ts";
-import { loadConfig } from "../shared/schema.ts";
+import { loadConfig, parseConfig } from "../shared/schema.ts";
 import { buildArgv } from "../shared/template.ts";
-import type { Config, InstanceId, InstanceState } from "../shared/types.ts";
+import type { CommandDef, Config, InstanceId, InstanceState, ProfileDef } from "../shared/types.ts";
+import { ConflictError, readDocFile } from "../shared/yaml-doc.ts";
+import { ConfigStore } from "./config-store.ts";
 import { groupAlive, matchesIdentity, processIdentity } from "./identity.ts";
 import { Instance } from "./instance.ts";
+import type { InstanceDeps } from "./instance.ts";
 import { checkHealth } from "./health.ts";
 import type { HealthResult } from "./health.ts";
 import { RpcServer } from "./ipc.ts";
@@ -14,6 +18,8 @@ import { killGroup, launch, stopGroup } from "./launcher.ts";
 import { AlreadyRunningError, acquireLock } from "./lock.ts";
 import type { Lock } from "./lock.ts";
 import { InstanceLogger } from "./logger.ts";
+import { startGroup as startGroupFlow, stopGroup as stopGroupFlow } from "./orchestrator.ts";
+import type { OrchestratorDeps } from "./orchestrator.ts";
 import { logFdMatches, reconcile } from "./reconcile.ts";
 import { StateStore } from "./state.ts";
 
@@ -35,6 +41,8 @@ export interface InstanceStatus {
 const TAIL_BYTES = 65536;
 /** 停机看门狗：超过这个时间无论清理到哪一步都退出，避免被 launchd 当成挂死 */
 const SHUTDOWN_WATCHDOG_MS = 10_000;
+/** mtime 差值容忍度，与 yaml-doc / config-store 保持一致 */
+const MTIME_TOLERANCE_MS = 1;
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -66,6 +74,65 @@ export function buildStatus(inst: Instance): InstanceStatus {
   };
 }
 
+/** 实例是不是「有进程在管」：这些状态下不许热替换命令定义 */
+function isActive(inst: Instance): boolean {
+  const snap = inst.state();
+  if (snap.pid !== null) return true;
+  return snap.state === "running" || snap.state === "starting" || snap.state === "stopping" || snap.state === "unhealthy";
+}
+
+/** 判断是不是普通映射：IPC 参数一律按运行时校验，不能信类型 */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * 允许写入的绝对路径白名单（spec §15）：
+ * 每个 command 的每个 profile 的 `files[]`（相对该命令的 cwd 解析），
+ * 加上每个 command 的 `notesFile`（相对 CMDECK_HOME）。
+ * 越界路径允许读，但写一律拒绝。
+ */
+function allowedWritePaths(config: Config, home: string): Set<string> {
+  const allowed = new Set<string>();
+  for (const command of config.commands) {
+    for (const profile of command.profiles) {
+      for (const file of profile.files) {
+        allowed.add(isAbsolute(file) ? resolve(file) : resolve(command.cwd, file));
+      }
+    }
+    if (command.notesFile !== null) {
+      allowed.add(isAbsolute(command.notesFile) ? resolve(command.notesFile) : resolve(home, command.notesFile));
+    }
+  }
+  return allowed;
+}
+
+/** 备注文件路径：notesFile 优先，否则按约定落到 <CMDECK_HOME>/notes/<commandId>.md */
+function notesPath(config: Config, home: string, commandId: string): string {
+  const command = config.commands.find((c) => c.id === commandId);
+  if (command === undefined) throw new Error(`未知命令 ${commandId}`);
+  const declared = command.notesFile ?? join("notes", `${commandId}.md`);
+  return isAbsolute(declared) ? resolve(declared) : resolve(home, declared);
+}
+
+/** 原子写任意文本：tmp → rename；expectedMtime 不符就抛 ConflictError（不覆盖） */
+async function writeTextAtomic(path: string, content: string, expectedMtime?: number): Promise<number> {
+  if (expectedMtime !== undefined) {
+    const info = await stat(path).catch(() => null);
+    if (info === null) throw new ConflictError(`文件不存在或已被删除：${path}`);
+    if (Math.abs(info.mtimeMs - expectedMtime) > MTIME_TOLERANCE_MS) {
+      throw new ConflictError(
+        `文件已被外部修改：${path}（期望 mtime ${expectedMtime}，磁盘上是 ${info.mtimeMs}），本次不覆盖`,
+      );
+    }
+  }
+  await mkdir(dirname(path), { recursive: true });
+  const tmp = `${path}.tmp`;
+  await writeFile(tmp, content, "utf8");
+  await rename(tmp, path);
+  return (await stat(path)).mtimeMs;
+}
+
 /**
  * supervisor 主程序。
  *
@@ -78,7 +145,7 @@ export async function main(): Promise<void> {
   const configPath = join(home, "commands.yaml");
   const sockPath = join(home, "supervisor.sock");
 
-  // 1. 配置
+  // 1. 配置。启动期先做一次一次性读：格式错就地退出，不能带着半份配置跑
   let config: Config;
   try {
     config = await loadConfig(configPath);
@@ -101,80 +168,52 @@ export async function main(): Promise<void> {
   }
 
   // 3. 读 state。reconcile 放到实例组装好之后再跑：它要直接 adopt/start 实例
-  const store = new StateStore(join(home, "state.json"));
-  const loaded = await store.load();
+  const stateStore = new StateStore(join(home, "state.json"));
+  const loaded = await stateStore.load();
 
   // 4. 组装命令 × profile
   const instances = new Map<InstanceId, Instance>();
   const loggers = new Map<InstanceId, InstanceLogger>();
+  // 每条实例当前用的命令定义指纹：配置改了但实例还在跑时，等它停下来再换（见 swapIfStale）
+  const defSignatures = new Map<InstanceId, string>();
+  const staleDefs = new Map<InstanceId, { def: CommandDef; profile: ProfileDef; signature: string }>();
+  // 外部改坏配置时的告警文案：保留旧配置、只在 UI 提示，绝不写盘（spec §6.1.1）
+  let configError: string | null = null;
+
+  const instanceDeps: InstanceDeps = {
+    launch,
+    stopGroup,
+    matchesIdentity,
+    processIdentity,
+    checkHealth,
+    groupAlive,
+    now: Date.now,
+  };
+
+  // 配置中心：写盘、重载、外部变更都在它里面；watcher 到下面的 load() 才真正启动
+  const configStore = new ConfigStore({
+    configPath,
+    onReload: (next) => {
+      configError = null;
+      applyConfig(next);
+    },
+    onError: (err) => {
+      configError = err.message;
+      console.warn(`配置错误（保留上一份可用配置，不写盘）：${err.message}`);
+    },
+  });
+
   const server = new RpcServer(buildHandlers());
   const logRoot = logHome();
 
   for (const def of config.commands) {
-    for (const profile of def.profiles) {
-      const id = `${def.id}/${profile.id}` as InstanceId;
-      const logPath = instanceLogPath(logRoot, id);
-      // pipe 模式下日志的唯一写者是子进程（fd 直连），logger 只读，所以用 tailer
-      const logger = new InstanceLogger({ filePath: logPath, mode: def.io === "pipe" ? "tailer" : "writer" });
-      loggers.set(id, logger);
-      // 第三个实参必须是 process.env，否则 {env:NAME} 永远解析成空串
-      const built = buildArgv(def, profile, process.env);
-      const inst = new Instance(
-        {
-          id,
-          def,
-          profile,
-          logger,
-          env: built.env,
-          logPath,
-          io: def.io,
-          // 不传 prior：启动期恢复全部交给 reconcile（它按记录决定 adopt / 回收 / 重启）
-        },
-        {
-          launch,
-          stopGroup,
-          matchesIdentity,
-          processIdentity,
-          checkHealth,
-          groupAlive,
-          now: Date.now,
-        },
-      );
-      instances.set(id, inst);
-
-      // 5. 接线：状态落盘 + 事件广播，缺一条就有功能是死的
-      inst.onState(() => {
-        // 必须 catch：落盘失败变成 unhandledRejection 会触发顶层 exit(1)，
-        // pty master fd 一关，所有受管进程一起收 SIGHUP（spec §13 明令禁止）
-        store
-          .set(id, inst.record())
-          .catch((e: unknown) => console.warn("状态落盘失败（降级，不中断进程管理）:", e));
-        server.broadcast({ type: "state", instanceId: id, ...buildStatus(inst) });
-      });
-      // 健康检查结果单独广播一条事件；status 里同时带最后一次结果
-      inst.onHealth((r) => {
-        server.broadcast({
-          type: "health",
-          instanceId: id,
-          healthy: r.healthy,
-          detail: r.healthy ? null : r.detail,
-          at: new Date(Date.now()).toISOString(),
-        });
-      });
-      inst.onData((chunk: string) => {
-        // Instance 转发前已 logger.append 过，所以 offset() 就是这条 chunk 的末尾偏移
-        server.broadcast({
-          type: "log",
-          instanceId: id,
-          stream: "stdout",
-          offset: logger.offset(),
-          data: Buffer.from(chunk).toString("base64"),
-        });
-      });
-    }
+    for (const profile of def.profiles) createInstance(def, profile);
   }
 
-  // 5. 恢复：按 state.json 的 desiredState 接管 / 回收 / 重启（决策表见 reconcile.ts）
+  // 5. 交给配置中心：mtime 对齐到磁盘最新，此后外部改动才会触发重载
+  applyConfig(await configStore.load());
+
+  // 6. 恢复：按 state.json 的 desiredState 接管 / 回收 / 重启（决策表见 reconcile.ts）
   const reconciled = await reconcile(loaded.instances, instances, {
     matchesIdentity,
     logFdMatches,
@@ -185,7 +224,7 @@ export async function main(): Promise<void> {
   });
   // 回收完的记录直接删掉：留着只会让下次启动再判一遍「已死」
   for (const id of [...reconciled.removed, ...reconciled.cleared]) {
-    await store.delete(id).catch((e: unknown) => {
+    await stateStore.delete(id).catch((e: unknown) => {
       console.warn("状态落盘失败（降级，不中断进程管理）:", e);
     });
   }
@@ -197,10 +236,10 @@ export async function main(): Promise<void> {
     console.warn(`恢复失败（${failure.id}）：${failure.message}`);
   }
 
-  // 6. handlers 已随 server 构造注册好，这里 listen
+  // 7. handlers 已随 server 构造注册好，这里 listen
   await server.listen(sockPath);
 
-  // 7. 信号：shuttingDown 防重入（连按两次 Ctrl-C 只跑一遍）
+  // 8. 信号：shuttingDown 防重入（连按两次 Ctrl-C 只跑一遍）
   let shuttingDown = false;
   const shutdown = (): void => {
     if (shuttingDown) return;
@@ -209,14 +248,15 @@ export async function main(): Promise<void> {
     watchdog.unref();
     void (async () => {
       try {
-        // allSettled：任何一个实例抛错都不能中断后面三个清理动作
+        // allSettled：任何一个实例抛错都不能中断后面几个清理动作
         const results = await Promise.allSettled([...instances.values()].map((i) => i.killForShutdown()));
         for (const r of results) {
           if (r.status === "rejected") console.error("停机失败:", r.reason);
         }
-        await store.flush();
+        await stateStore.flush();
         // 不关日志会在 exit(0) 时丢掉未 flush 的尾部字节
         await Promise.allSettled([...loggers.values()].map((l) => l.close()));
+        configStore.close();
         await server.close();
       } finally {
         await lock.release().catch((e: unknown) => console.error("释放锁失败:", e));
@@ -229,6 +269,170 @@ export async function main(): Promise<void> {
   };
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);
+
+  /** 命令定义的指纹：只用来判断「定义有没有变」 */
+  function defSignature(def: CommandDef): string {
+    return JSON.stringify(def);
+  }
+
+  /** 建一个实例并接进状态 / 事件流（初次组装与配置变更共用这一条路径） */
+  function createInstance(def: CommandDef, profile: ProfileDef): Instance {
+    const id = `${def.id}/${profile.id}` as InstanceId;
+    const logPath = instanceLogPath(logRoot, id);
+    // pipe 模式下日志的唯一写者是子进程（fd 直连），logger 只读，所以用 tailer
+    const logger = new InstanceLogger({ filePath: logPath, mode: def.io === "pipe" ? "tailer" : "writer" });
+    loggers.set(id, logger);
+    // 第三个实参必须是 process.env，否则 {env:NAME} 永远解析成空串
+    const built = buildArgv(def, profile, process.env);
+    const inst = new Instance(
+      {
+        id,
+        def,
+        profile,
+        logger,
+        env: built.env,
+        logPath,
+        io: def.io,
+        // 不传 prior：启动期恢复全部交给 reconcile（它按记录决定 adopt / 回收 / 重启）
+      },
+      instanceDeps,
+    );
+    instances.set(id, inst);
+    defSignatures.set(id, defSignature(def));
+    wire(id, inst);
+    return inst;
+  }
+
+  /** 接线：状态落盘 + 事件广播，缺一条就有功能是死的 */
+  function wire(id: InstanceId, inst: Instance): void {
+    inst.onState(() => {
+      // 必须 catch：落盘失败变成 unhandledRejection 会触发顶层 exit(1)，
+      // pty master fd 一关，所有受管进程一起收 SIGHUP（spec §13 明令禁止）
+      stateStore
+        .set(id, inst.record())
+        .catch((e: unknown) => console.warn("状态落盘失败（降级，不中断进程管理）:", e));
+      server.broadcast({ type: "state", instanceId: id, ...buildStatus(inst) });
+      // 定义改过但当时还在跑：等它停下来再换上新定义
+      swapIfStale(id, inst);
+    });
+    // 健康检查结果单独广播一条事件；status 里同时带最后一次结果
+    inst.onHealth((r) => {
+      server.broadcast({
+        type: "health",
+        instanceId: id,
+        healthy: r.healthy,
+        detail: r.healthy ? null : r.detail,
+        at: new Date(Date.now()).toISOString(),
+      });
+    });
+    inst.onData((chunk: string) => {
+      // Instance 转发前已 logger.append 过，所以 offset() 就是这条 chunk 的末尾偏移
+      server.broadcast({
+        type: "log",
+        instanceId: id,
+        stream: "stdout",
+        offset: loggers.get(id)?.offset() ?? 0,
+        data: Buffer.from(chunk).toString("base64"),
+      });
+    });
+  }
+
+  /** 配置变更后把实例集合调整成配置描述的样子 */
+  function applyConfig(next: Config): void {
+    config = next;
+    const wanted = new Map<InstanceId, { def: CommandDef; profile: ProfileDef }>();
+    for (const def of next.commands) {
+      for (const profile of def.profiles) wanted.set(`${def.id}/${profile.id}`, { def, profile });
+    }
+
+    // 1. 配置里删掉的实例：先停（不留看不见的孤儿进程），再回收 logger 与状态记录
+    for (const id of [...instances.keys()]) {
+      if (wanted.has(id)) continue;
+      const inst = instances.get(id);
+      instances.delete(id);
+      defSignatures.delete(id);
+      staleDefs.delete(id);
+      if (inst !== undefined && isActive(inst)) {
+        void inst
+          .stop(true)
+          .catch((e: unknown) => console.warn(`停止已从配置删除的实例 ${id} 失败：${errorMessage(e)}`));
+      }
+      void loggers.get(id)?.close().catch(() => {
+        // 关不上不影响后续
+      });
+      loggers.delete(id);
+      void stateStore.delete(id).catch(() => {
+        // 记录删不掉最多下次启动多判一次「已死」
+      });
+    }
+
+    // 2. 新增 / 定义变更的实例
+    for (const [id, entry] of wanted) {
+      const signature = defSignature(entry.def);
+      const existing = instances.get(id);
+      if (existing !== undefined && defSignatures.get(id) === signature) continue;
+      if (existing !== undefined && isActive(existing)) {
+        // 正在跑：进程已经按旧定义起来了，热替换会丢状态；记下来等它停下来再换
+        staleDefs.set(id, { def: entry.def, profile: entry.profile, signature });
+        continue;
+      }
+      if (existing !== undefined) {
+        // 空闲实例直接按新定义重建（旧对象没有定时器在跑，可以丢弃）
+        instances.delete(id);
+        void loggers.get(id)?.close().catch(() => {
+          // 同上
+        });
+        loggers.delete(id);
+        void stateStore.delete(id).catch(() => {
+          // 同上
+        });
+      }
+      staleDefs.delete(id);
+      createInstance(entry.def, entry.profile);
+    }
+  }
+
+  /** 实例停下来之后，把「定义已变更」的旧对象换成按新定义建的（下一次启动就用新命令） */
+  function swapIfStale(id: InstanceId, inst: Instance): void {
+    const pending = staleDefs.get(id);
+    if (pending === undefined) return;
+    if (instances.get(id) !== inst) {
+      staleDefs.delete(id);
+      return;
+    }
+    if (isActive(inst)) return;
+    staleDefs.delete(id);
+    defSignatures.delete(id);
+    instances.delete(id);
+    void loggers.get(id)?.close().catch(() => {
+      // 同上
+    });
+    loggers.delete(id);
+    void stateStore.delete(id).catch(() => {
+      // 同上
+    });
+    createInstance(pending.def, pending.profile);
+  }
+
+  /** 等实例真正进入 running：比 start() 返回更严格，编排的看门狗就靠它 */
+  async function waitRunning(id: InstanceId, timeoutMs: number): Promise<void> {
+    const inst = instances.get(id);
+    if (inst === undefined) throw new Error(`未知实例 ${id}`);
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const snap = inst.state();
+      if (snap.state === "running" || snap.state === "unhealthy") return;
+      if (Date.now() >= deadline) {
+        throw new Error(`实例 ${id} 在 ${timeoutMs}ms 内未进入 running（当前 ${snap.state}）`);
+      }
+      await sleep(50);
+    }
+  }
+
+  /** 编排的依赖注入：实例表与命令表都是「当下这一份」，配置一变就跟着变 */
+  function orchestratorDeps(): OrchestratorDeps {
+    return { instances, groups: config.groups, commands: config.commands, waitRunning, sleep };
+  }
 
   /** handlers 全表；未知 instanceId 一律抛错，由 IPC 层转成 -32603 */
   function buildHandlers(): RpcHandlers {
@@ -264,6 +468,43 @@ export async function main(): Promise<void> {
       // offset 是「读到哪儿」的下一个位置：客户端拿它继续 follow，不会重复消费同一段字节
       return { offset: end, data: slice.toString("base64") };
     };
+    /** params.command 必须是一个映射（zod 的校验在 config-store 里） */
+    const commandInput = (params: any): Record<string, unknown> => {
+      const value = params?.command;
+      if (!isRecord(value)) throw new Error("缺少 command");
+      return value;
+    };
+    /** params.group 必须是一个映射 */
+    const groupInput = (params: any): Record<string, unknown> => {
+      const value = params?.group;
+      if (!isRecord(value)) throw new Error("缺少 group");
+      return value;
+    };
+    const expectedMtime = (params: any): number | undefined =>
+      typeof params?.expectedMtime === "number" ? params.expectedMtime : undefined;
+    const requireString = (value: unknown, name: string): string => {
+      if (typeof value !== "string" || value === "") throw new Error(`缺少 ${name}`);
+      return value;
+    };
+    /** 请求里的路径：相对路径按 commands.yaml 所在目录解析（与 cwd 的解析基准一致） */
+    const resolvePath = (value: unknown): string => {
+      const target = requireString(value, "path");
+      return isAbsolute(target) ? resolve(target) : resolve(config.baseDir, target);
+    };
+    /** 只校验待保存的那一条：其余命令沿用当前生效的配置 */
+    const validateCommand = (candidate: Record<string, unknown>): { ok: boolean; errors: string[] } => {
+      const others = config.commands.filter((c) => c.id !== candidate.id);
+      try {
+        parseConfig(
+          { version: 1, defaults: config.defaults, groups: config.groups, commands: [...others, candidate] },
+          config.baseDir,
+        );
+        return { ok: true, errors: [] };
+      } catch (err) {
+        return { ok: false, errors: [errorMessage(err)] };
+      }
+    };
+
     return {
       subscribe: async () => snapshot(),
       "commands.list": async () => ({
@@ -274,7 +515,92 @@ export async function main(): Promise<void> {
           group: def.group,
           io: def.io,
         })),
+        // UI 保存时要带这个 expectedMtime；语法错时 configError 非空，用来做顶部常驻告警
+        mtime: configStore.mtime(),
+        configError,
       }),
+      "commands.upsert": async (params: any) => ({
+        config: await configStore.upsert(commandInput(params), expectedMtime(params)),
+      }),
+      "commands.delete": async (params: any) => {
+        const commandId = requireString(params?.commandId, "commandId");
+        if (!config.commands.some((c) => c.id === commandId)) throw new Error(`未知命令 ${commandId}`);
+        const targets = [...instances.entries()].filter(([id]) => id.startsWith(`${commandId}/`));
+        const active = targets.filter(([, inst]) => isActive(inst));
+        if (active.length > 0 && params?.force !== true) {
+          throw new Error(
+            `命令 ${commandId} 正在运行（${active.map(([id]) => id).join(", ")}），先停止再删，或带 force`,
+          );
+        }
+        // force：先把进程停干净，再删配置（配置一删，实例就从实例表里消失）
+        for (const [, inst] of active) await inst.stop(true);
+        return { config: await configStore.remove(commandId, expectedMtime(params)) };
+      },
+      "commands.reorder": async (params: any) => ({
+        config: await configStore.reorder(
+          params?.group === undefined || params?.group === null ? null : String(params.group),
+          Array.isArray(params?.ids) ? params.ids.map(String) : [],
+          expectedMtime(params),
+        ),
+      }),
+      "groups.upsert": async (params: any) => ({
+        config: await configStore.upsertGroup(groupInput(params), expectedMtime(params)),
+      }),
+      "groups.delete": async (params: any) => ({
+        config: await configStore.removeGroup(requireString(params?.groupId, "groupId"), expectedMtime(params)),
+      }),
+      "groups.start": async (params: any) =>
+        startGroupFlow(orchestratorDeps(), requireString(params?.groupId, "groupId")),
+      "groups.stop": async (params: any) => {
+        await stopGroupFlow(orchestratorDeps(), requireString(params?.groupId, "groupId"));
+        return { ok: true };
+      },
+      validate: async (params: any) => validateCommand(commandInput(params)),
+      "config.reload": async () => ({ config: await configStore.reload() }),
+      "files.read": async (params: any) => {
+        const target = resolvePath(params?.path);
+        // 越界路径允许读（spec §15）：本工具的安全边界等于本机用户权限
+        const file = await readDocFile(target);
+        return { path: target, content: file.text, mtimeMs: file.mtimeMs };
+      },
+      "files.write": async (params: any) => {
+        const target = resolvePath(params?.path);
+        // 写只允许白名单内的路径：profile.files[] 与 notesFile
+        if (!allowedWritePaths(config, home).has(target)) {
+          throw new Error(`不在允许写入的白名单内：${target}`);
+        }
+        const mtimeMs = await writeTextAtomic(target, String(params?.content ?? ""), expectedMtime(params));
+        return { path: target, mtimeMs };
+      },
+      "files.stat": async (params: any) => {
+        const target = resolvePath(params?.path);
+        try {
+          const info = await stat(target);
+          return { path: target, exists: true, mtimeMs: info.mtimeMs, size: info.size };
+        } catch {
+          // 不存在不是错误：UI 用它判断「要不要新建」
+          return { path: target, exists: false, mtimeMs: null, size: 0 };
+        }
+      },
+      "notes.read": async (params: any) => {
+        const commandId = requireString(params?.commandId, "commandId");
+        const target = notesPath(config, home, commandId);
+        try {
+          const file = await readDocFile(target);
+          return { commandId, path: target, content: file.text, mtimeMs: file.mtimeMs };
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+            return { commandId, path: target, content: "", mtimeMs: 0 };
+          }
+          throw err;
+        }
+      },
+      "notes.write": async (params: any) => {
+        const commandId = requireString(params?.commandId, "commandId");
+        const target = notesPath(config, home, commandId);
+        const mtimeMs = await writeTextAtomic(target, String(params?.content ?? ""), expectedMtime(params));
+        return { commandId, path: target, mtimeMs };
+      },
       "instances.list": async () => snapshot(),
       "instances.status": async (params: any) => buildStatus(find(params.instanceId)),
       "instances.start": async (params: any) => {
