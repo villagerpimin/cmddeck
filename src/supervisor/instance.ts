@@ -27,6 +27,8 @@ export interface InstanceDeps {
   launch: typeof launch;
   stopGroup: typeof stopGroup;
   matchesIdentity: typeof matchesIdentity;
+  // 判活注入点：ps 抛错 / 读不到身份这两个分支要靠它才测得了
+  processIdentity: typeof processIdentity;
   groupAlive: (pgid: number) => boolean;
   now: () => number;
 }
@@ -390,7 +392,7 @@ export class Instance {
   /** 读进程启动时间；读不到就 null（调用方据此退化成「只清追踪」） */
   private readStartTime(pid: number): string | null {
     try {
-      return processIdentity(pid)?.startTime ?? null;
+      return this.deps.processIdentity(pid)?.startTime ?? null;
     } catch {
       return null;
     }

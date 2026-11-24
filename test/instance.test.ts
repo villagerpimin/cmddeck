@@ -193,3 +193,21 @@ test("nextBackoff 指数增长并封顶", () => {
   assert.equal(nextBackoff(3, 100, 1000), 800);
   assert.equal(nextBackoff(9, 100, 1000), 1000);
 });
+
+test("processIdentity 抛错时 procStartTime 退化为 null，不阻塞 spawn", async () => {
+  const inst = mk({ cmd: "sleep 30" }, {
+    processIdentity: () => { throw new Error("ps 不可用"); },
+  });
+  const s = await inst.start();
+  assert.equal(s.state, "running");
+  assert.equal(inst.record().procStartTime, null); // 读不到就是 null，不是崩
+  await inst.stop();
+});
+test("processIdentity 可注入（拿到的是注入值）", async () => {
+  const inst = mk({ cmd: "sleep 30" }, {
+    processIdentity: (pid) => ({ pid, startTime: "INJECTED" }),
+  });
+  await inst.start();
+  assert.equal(inst.record().procStartTime, "INJECTED");
+  await inst.stop();
+});

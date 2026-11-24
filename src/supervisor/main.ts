@@ -4,7 +4,7 @@ import { dataHome, instanceLogPath, logHome } from "../shared/home.ts";
 import { loadConfig } from "../shared/schema.ts";
 import { buildArgv } from "../shared/template.ts";
 import type { Config, InstanceId, InstanceState, InstanceStateRecord } from "../shared/types.ts";
-import { groupAlive, matchesIdentity } from "./identity.ts";
+import { groupAlive, matchesIdentity, processIdentity } from "./identity.ts";
 import { Instance } from "./instance.ts";
 import { RpcServer } from "./ipc.ts";
 import type { RpcHandlers } from "./ipc.ts";
@@ -169,7 +169,7 @@ export async function main(): Promise<void> {
           // 传改写后的记录：state/lastError 已修正，pid/pgid 在残留分支被保留
           prior: priorById.get(id),
         },
-        { launch, stopGroup, matchesIdentity, groupAlive, now: Date.now },
+        { launch, stopGroup, matchesIdentity, processIdentity, groupAlive, now: Date.now },
       );
       instances.set(id, inst);
 

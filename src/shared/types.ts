@@ -1,4 +1,4 @@
-export type InstanceState = "stopped" | "starting" | "running" | "stopping" | "crashed" | "failed";
+export type InstanceState = "stopped" | "starting" | "running" | "stopping" | "crashed" | "failed" | "unhealthy";
 export type InstanceId = `${string}/${string}`;
 
 export interface RestartDef {
