@@ -50,8 +50,26 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
 }
 
+/**
+ * 启动前的环境校验。
+ *
+ * 动机很具体：pty 在 cwd 不存在时会**静默**返回 exitCode=1、零输出
+ * （连 "no such file or directory" 都不打印），界面上只剩「已崩溃 / 退出码 1 / 日志空白」，
+ * 完全没法定位。这里提前拦一道，把原因写成人能读懂的一句话。
+ */
+function assertLaunchable(cwd: string): void {
+  let st;
+  try {
+    st = statSync(cwd);
+  } catch {
+    throw new Error(`工作目录不存在：${cwd}`);
+  }
+  if (!st.isDirectory()) throw new Error(`工作目录不是目录：${cwd}`);
+}
+
 /** 起一个进程；io 决定用 PTY 还是 fd 直连（两者的 pid/pgid 都是「自己就是组长」） */
 export function launch(spec: LaunchSpec): Launched {
+  assertLaunchable(spec.cwd);
   return spec.io === "pipe" ? launchPipe(spec) : launchPty(spec);
 }
 

@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -100,4 +100,27 @@ test("pipe 模式不产生 supervisor 侧管道（stdout 直接是文件）", as
   }
   assert.ok(statSync(log).ino > 0);
   await collect(p);
+});
+
+test("cwd 不存在时 launch 直接抛可读错误（pty 自己只会静默 exit 1、零输出）", () => {
+  const log = join(tmpdir(), `cmddeck-cwd-${randomUUID()}.log`);
+  assert.throws(
+    () => launch({ argv: ["/bin/sh", "-c", "true"], cwd: join(tmpdir(), "cmddeck-not-here"), env: {}, logPath: log, io: "pty" }),
+    /工作目录不存在/,
+  );
+  // pipe 分支也走同一道检查
+  assert.throws(
+    () => launch({ argv: ["/bin/sh", "-c", "true"], cwd: join(tmpdir(), "cmddeck-not-here"), env: {}, logPath: log, io: "pipe" }),
+    /工作目录不存在/,
+  );
+});
+
+test("cwd 指向普通文件时也拒绝（否则会在错误的地方静默跑起来）", async () => {
+  const file = join(tmpdir(), `cmddeck-file-${randomUUID()}`);
+  await writeFile(file, "x", "utf8");
+  const log = join(tmpdir(), `cmddeck-cwd-${randomUUID()}.log`);
+  assert.throws(
+    () => launch({ argv: ["/bin/sh", "-c", "true"], cwd: file, env: {}, logPath: log, io: "pty" }),
+    /不是目录/,
+  );
 });

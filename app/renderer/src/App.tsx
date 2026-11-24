@@ -372,11 +372,11 @@ export default function App() {
               <div className="head">
                 <h1>{command?.name ?? commandId}</h1>
                 <div className="actions">
-                  <button disabled={busyOrIdle} onClick={() => void act("instances.start", selected)}>启动</button>
+                  <button className="primary" disabled={busyOrIdle} onClick={() => void act("instances.start", selected)}>启动</button>
                   <button disabled={busyOrIdle} onClick={() => void act("instances.restart", selected)}>重启</button>
                   <button disabled={busyOrIdle} onClick={() => void act("instances.stop", selected)}>停止</button>
-                  <span className="spacer" />
-                  <button onClick={() => { setEditing(commandId); }}>编辑命令</button>
+                  <span className="sep" />
+                  <button className="ghost" onClick={() => { setEditing(commandId); }}>编辑命令</button>
                   <button className="danger" onClick={() => { if (commandId !== null) void removeCommand(commandId); }}>删除</button>
                 </div>
               </div>

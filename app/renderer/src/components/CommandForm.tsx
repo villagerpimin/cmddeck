@@ -199,11 +199,13 @@ export default function CommandForm({ commandId, groups, configMtime, onSaved, o
       <div className="editor-bar">
         <span className="editor-path">{isNew ? "新建命令" : `编辑 ${commandId}`}</span>
         <span className="spacer" />
-        <button onClick={onCancel}>取消</button>
-        <button className="primary" disabled={saving} onClick={() => { void save(); }}>
+        <button className="btn ghost" onClick={onCancel}>取消</button>
+        <button className="btn primary" disabled={saving} onClick={() => { void save(); }}>
           {saving ? "保存中…" : "保存"}
         </button>
       </div>
+      {/* 头部固定，内容区自己滚：字段多的时候「保存」不会跟着飘走 */}
+      <div className="form-body">
 
       {conflict && (
         <div className="banner warn">
@@ -291,6 +293,7 @@ export default function CommandForm({ commandId, groups, configMtime, onSaved, o
         {preview.missing.length > 0 && (
           <div className="hint warn">这些变量没定义：{preview.missing.join(", ")}</div>
         )}
+      </div>
       </div>
     </div>
   );

@@ -1,6 +1,7 @@
 import { readFileSync, statSync } from "node:fs";
 import { mkdir, rename, stat, unlink, writeFile } from "node:fs/promises";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
+import { resolveFrom } from "../shared/paths.ts";
 import { dataHome, instanceLogPath, logHome } from "../shared/home.ts";
 import { loadConfig, parseConfig } from "../shared/schema.ts";
 import { buildArgv } from "../shared/template.ts";
@@ -105,11 +106,11 @@ function allowedWritePaths(config: Config, home: string): Set<string> {
   for (const command of config.commands) {
     for (const profile of command.profiles) {
       for (const file of profile.files) {
-        allowed.add(isAbsolute(file) ? resolve(file) : resolve(command.cwd, file));
+        allowed.add(resolveFrom(file, command.cwd));
       }
     }
     if (command.notesFile !== null) {
-      allowed.add(isAbsolute(command.notesFile) ? resolve(command.notesFile) : resolve(home, command.notesFile));
+      allowed.add(resolveFrom(command.notesFile, home));
     }
   }
   return allowed;
@@ -120,7 +121,7 @@ function notesPath(config: Config, home: string, commandId: string): string {
   const command = config.commands.find((c) => c.id === commandId);
   if (command === undefined) throw new Error(`未知命令 ${commandId}`);
   const declared = command.notesFile ?? join("notes", `${commandId}.md`);
-  return isAbsolute(declared) ? resolve(declared) : resolve(home, declared);
+  return resolveFrom(declared, home);
 }
 
 /** 原子写任意文本：tmp → rename；expectedMtime 不符就抛 ConflictError（不覆盖） */
@@ -523,7 +524,7 @@ export async function main(): Promise<void> {
     /** 请求里的路径：相对路径按 commands.yaml 所在目录解析（与 cwd 的解析基准一致） */
     const resolvePath = (value: unknown): string => {
       const target = requireString(value, "path");
-      return isAbsolute(target) ? resolve(target) : resolve(config.baseDir, target);
+      return resolveFrom(target, config.baseDir);
     };
     /** 只校验待保存的那一条：其余命令沿用当前生效的配置 */
     const validateCommand = (candidate: Record<string, unknown>): { ok: boolean; errors: string[] } => {
@@ -569,7 +570,7 @@ export async function main(): Promise<void> {
         if (def !== undefined) {
           for (const profile of def.profiles) {
             for (const file of profile.files) {
-              files.push(isAbsolute(file) ? resolve(file) : resolve(def.cwd, file));
+              files.push(resolveFrom(file, def.cwd));
             }
           }
         }

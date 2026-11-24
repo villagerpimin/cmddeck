@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
-import { dirname, isAbsolute, resolve } from "node:path";
+import { dirname, resolve } from "node:path";
+import { resolveFrom } from "./paths.ts";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
 import type { CommandDef, Config, GroupDef, ProfileDef } from "./types.ts";
@@ -139,7 +140,8 @@ export function parseConfig(raw: unknown, baseDir: string = process.cwd()): Conf
     ...c,
     name: c.name ?? c.id,
     // 相对 cwd 必须按 baseDir 解析，否则会落到 supervisor 自己的进程目录
-    cwd: isAbsolute(c.cwd) ? c.cwd : resolve(baseDir, c.cwd),
+    // cwd 支持 ~ 展开；相对路径按 commands.yaml 所在目录解析
+    cwd: resolveFrom(c.cwd, baseDir),
     // shell 的缺省值来自 defaults.shell，命令级优先
     shell: c.shell ?? data.defaults.shell,
     // defaults.env 合入每个命令，命令级优先

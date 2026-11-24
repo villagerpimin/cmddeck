@@ -98,11 +98,11 @@ export default function Notes({ commandId, onNavigate }: NotesProps) {
         <span className="spacer" />
         {editing ? (
           <>
-            <button onClick={() => { setDraft(content); setEditing(false); }}>取消</button>
-            <button className="primary" onClick={() => { void save(); }}>保存</button>
+            <button className="btn ghost sm" onClick={() => { setDraft(content); setEditing(false); }}>取消</button>
+            <button className="btn primary sm" onClick={() => { void save(); }}>保存</button>
           </>
         ) : (
-          <button onClick={() => { setEditing(true); }}>编辑</button>
+          <button className="btn sm" onClick={() => { setEditing(true); }}>编辑</button>
         )}
       </div>
 

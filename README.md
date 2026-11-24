@@ -133,11 +133,13 @@ node src/cli/main.ts uninstall
 - **改 YAML 绝不重建文档**：一律在既有 `Document` 上原位改节点，注释与未知字段原样保留；只写调用方显式给出的键，补出来的默认值不落盘。
 - **写盘两道闸**：mtime 冲突检测（不对就不覆盖）+ 写前跑一遍 `parseConfig` 校验（不过就一个字节都不写）。
 - **文件写入白名单**：只允许写各 profile 的 `files[]` 与 `notesFile`；越界路径**读**可以，**写**一律拒绝。
+- **路径支持 `~`**：`cwd`、`profiles[].files`、`notesFile` 里的 `~/x` 都会展开成家目录；相对路径按 `commands.yaml` 所在目录解析。
+- **起不来时给原因**：`cwd` 不存在 / 不是目录时启动前就拦下，实例标记 `failed` 并写明原因（pty 自己只会静默 exit 1、零输出，界面会是一片空白）。
 
 ## 开发
 
 ```bash
-npm test          # 228 条测试（supervisor / 配置读写 / GUI bridge / 进程拉起 / 纯函数）
+npm test          # 235 条测试（supervisor / 配置读写 / GUI bridge / 进程拉起 / 纯函数）
 npm run typecheck # supervisor 与 app 两套 tsconfig
 ./scripts/acceptance.sh   # 端到端验收：真启停一个实例、检查无残留进程组
 ```

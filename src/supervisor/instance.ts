@@ -4,6 +4,7 @@ import { checkHealth, resolveHealthTarget } from "./health.ts";
 import type { HealthResult } from "./health.ts";
 import { groupAlive, matchesIdentity, processIdentity } from "./identity.ts";
 import { launch, stopGroup } from "./launcher.ts";
+import type { Launched } from "./launcher.ts";
 import type { InstanceLogger } from "./logger.ts";
 
 export interface StateSnapshot {
@@ -267,13 +268,25 @@ export class Instance {
     this.rec.lastError = null;
     this.notify();
 
-    const proc = this.deps.launch({
-      argv: built.argv,
-      cwd: def.cwd,
-      io: this.cfg.io,
-      env: this.cfg.env,
-      logPath: this.cfg.logPath,
-    });
+    let proc: Launched;
+    try {
+      proc = this.deps.launch({
+        argv: built.argv,
+        cwd: def.cwd,
+        io: this.cfg.io,
+        env: this.cfg.env,
+        logPath: this.cfg.logPath,
+      });
+    } catch (err) {
+      // 起不来（cwd 不存在、shell 缺失等）：标 failed 并把原因留下来。
+      // 不这么处理的话状态会永远停在 starting，用户只看到「点了没反应」。
+      const message = err instanceof Error ? err.message : String(err);
+      this.rec.state = "failed";
+      this.rec.lastError = message;
+      this.cfg.logger.append(`\n启动失败：${message}\n`);
+      this.notify();
+      throw err;
+    }
     this.owned = true;
     this.adopted = false;
 

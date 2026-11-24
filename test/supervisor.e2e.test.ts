@@ -466,3 +466,17 @@ test("配置里删掉命令后重启：残留进程被回收，state.json 里的
     if (groupAlive(pid)) killGroup(pid, "SIGKILL");
   }
 });
+
+test("cwd 不存在：启动抛可读错误，状态落 failed 而不是卡在 starting", async () => {
+  const home = await mkTmpHome({ commands: [{ id: "bad", cmd: "echo hi", cwd: "/definitely/not/here" }] });
+  const { cli, stop } = await startSupervisor(home);
+  try {
+    await assert.rejects(
+      () => cli.request("instances.start", { instanceId: "bad/default" }),
+      /工作目录不存在/,
+    );
+    const st = await cli.request<any>("instances.status", { instanceId: "bad/default" });
+    assert.equal(st.state, "failed");
+    assert.match(String(st.lastError), /工作目录不存在/);
+  } finally { await stop(); }
+});

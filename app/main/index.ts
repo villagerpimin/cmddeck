@@ -8,6 +8,7 @@ import {
   shell,
   Tray,
 } from "electron";
+import { writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { SupervisorBridge } from "./bridge.ts";
@@ -18,14 +19,14 @@ import { dataHome } from "../../src/shared/home.ts";
 const here = dirname(fileURLToPath(import.meta.url));
 
 /**
- * 22×22 的托盘图标，内联 base64：不依赖构建产物里的图片文件，
+ * 18pt（36px @2x）的托盘图标 `>_`，内联 base64：不依赖构建产物里的图片文件，
  * 打包进 asar 之后路径不会变。normal 用 template image 跟随菜单栏主题变色，
  * alert 用固定红色（template 会把颜色压成黑/白，红色告警就没了）。
  */
 const TRAY_NORMAL =
-  "iVBORw0KGgoAAAANSUhEUgAAABYAAAAWCAYAAADEtGw7AAAAeklEQVR4nL3UyQ3AIAxEURqiGJpxMy6QMj4XckFAWDIZyReEngQGByAoSoKuwhEwwGtZXTuGE5AZJ9c9W7BPwDa+Cu+gQ7x3/NOkGTy707fkERwv0CexB9sHsPXgk6a18V9h2VXImid7btIPIvvS0iEkHZvSQX9VMrgAL0yOZwRwTSkAAAAASUVORK5CYII=";
+  "iVBORw0KGgoAAAANSUhEUgAAACQAAAAkCAYAAADhAJiYAAAAZElEQVR42u3WMQqAMAyF4XeXnM01l/OAurTgIEqktW/4fwhdOnyQJRIRkXebpL29ywtJx2XSDWSBSlCgQBmhApDjysCAmYnpt9PbfL6tKufH3d+niRGgLOKHg6on7PSVERH90Qn20XsL4iweTwAAAABJRU5ErkJggg==";
 const TRAY_ALERT =
-  "iVBORw0KGgoAAAANSUhEUgAAABYAAAAWCAYAAADEtGw7AAAAgUlEQVR4nL3UwQ3AIAgFUBdiEk6GXVjG+YhjtBe9NGJF+3v4F2NeIgjJhBMiEHQVJhNWEy4t2s624WzC1YQvJ7XdCcFlAj5TVuEI6uKj50fRnjyDZzV9S/VgOkB7aATrB7CO4J2muU38BYaVAtY82HeDDghspKFLCLo2oYv+KDD4Bkx2w5L9QEq5AAAAAElFTkSuQmCC";
+  "iVBORw0KGgoAAAANSUhEUgAAACQAAAAkCAYAAADhAJiYAAAAkElEQVR42u3XywnAIBAEUHuxHI/W4NXmUpN1JJcEEhB1hZ3MYQ5DLrPwwHw2oeUUmBIEEkgggb4pLafjvv4Oii2n85XKBoKgZoWKRq2UoKjVIgxlKUNQ1gF31M6QK2p3sIeKAjEeGdVNTfXYU70YqT4dFsyzO81SEOtHrztK9F7QICDrCut+ZPrrEEgggRC5APB3IrPP8vl9AAAAAElFTkSuQmCC";
 
 let win: BrowserWindow | null = null;
 let bridge: SupervisorBridge | null = null;
@@ -76,12 +77,16 @@ function makeWindow(): BrowserWindow {
   } else {
     void w.loadFile(join(here, "../renderer/index.html"));
   }
-
   if (process.env.CMDECK_SMOKE === "1") {
     w.webContents.once("did-finish-load", () => {
       setTimeout(() => {
-        void w.webContents
-          .executeJavaScript("document.body.innerText")
+        // CMDECK_SHOT=<path> 顺手存一张窗口截图：调视觉时比只看 innerText 有用
+        const shotPath = process.env.CMDECK_SHOT;
+        const shot = shotPath === undefined
+          ? Promise.resolve()
+          : w.webContents.capturePage().then((img) => { writeFileSync(shotPath, img.toPNG()); });
+        void shot
+          .then(() => w.webContents.executeJavaScript("document.body.innerText"))
           .then((text: unknown) => {
             console.log(`SMOKE_TEXT_BEGIN\n${String(text)}\nSMOKE_TEXT_END`);
             app.exit(0);
@@ -99,7 +104,11 @@ function makeWindow(): BrowserWindow {
 
 function trayImage(): Electron.NativeImage {
   const alert = hasAlert([...trayInstances.values()]);
-  const img = nativeImage.createFromDataURL(`data:image/png;base64,${alert ? TRAY_ALERT : TRAY_NORMAL}`);
+  // 36px 图按 scaleFactor 2 解析成 18pt：菜单栏里尺寸合适且高分屏不糊
+  const img = nativeImage.createFromBuffer(
+    Buffer.from(alert ? TRAY_ALERT : TRAY_NORMAL, "base64"),
+    { scaleFactor: 2 },
+  );
   if (!alert) img.setTemplateImage(true);
   return img;
 }

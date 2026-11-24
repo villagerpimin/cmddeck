@@ -139,7 +139,7 @@ export default function FileEditor({ path, instanceRunning, onRequestRestart }: 
         <span className="editor-path" title={path}>{path.split("/").pop()}</span>
         {dirty && <span className="tag warn">未保存</span>}
         <span className="spacer" />
-        <button onClick={() => { void save(); }} disabled={!dirty}>保存</button>
+        <button className="btn primary sm" onClick={() => { void save(); }} disabled={!dirty}>保存</button>
       </div>
 
       {conflict && (
