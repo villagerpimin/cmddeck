@@ -1,8 +1,11 @@
+import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseConfig } from "../src/shared/schema.ts";
 import type { CommandDef, ProfileDef } from "../src/shared/types.ts";
+import type { Launched, LaunchSpec } from "../src/supervisor/launcher.ts";
 
 /** 等待 ms 毫秒 */
 export function sleep(ms: number): Promise<void> {
@@ -47,4 +50,55 @@ export function def(over: Partial<CommandDef> = {}): CommandDef {
 /** 造一个 ProfileDef：默认 default profile，vars 为空 */
 export function profile(over: Partial<ProfileDef> = {}): ProfileDef {
   return { id: "default", name: "default", vars: {}, files: [], ...over };
+}
+
+/** 把 ProcessEnv 收成纯 string 的 Record：PTY 的 env 不接受 undefined 值 */
+function stringEnv(env: NodeJS.ProcessEnv): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (typeof value === "string") out[key] = value;
+  }
+  return out;
+}
+
+/**
+ * 造一个 LaunchSpec：默认用 /bin/sh -c 跑 cmd、cwd 取当前目录。
+ * logPath 落在系统临时目录（mkTmpDir 是异步的，没法当同步默认值），需要时用 over.logPath 覆盖。
+ */
+export function spec(cmd: string, over: Partial<LaunchSpec> = {}): LaunchSpec {
+  return {
+    argv: ["/bin/sh", "-c", cmd],
+    cwd: process.cwd(),
+    env: stringEnv(process.env),
+    logPath: join(tmpdir(), `cmddeck-spec-${randomUUID()}.log`),
+    ...over,
+  };
+}
+
+/** 订阅输出与退出，返回累积的输出；exit 后留一点时间把尾巴数据收完 */
+export function collect(p: Launched): Promise<string> {
+  let out = "";
+  p.onData((chunk) => {
+    out += chunk;
+  });
+  return new Promise((resolveCollect) => {
+    p.onExit(() => {
+      setTimeout(() => resolveCollect(out), 50);
+    });
+  });
+}
+
+/**
+ * 列进程组成员。必须用 pgrep -g：ps -o pid= -g 只保证列出组长，
+ * 「组长已退出但组还活着」的用例全靠这里按 pgid 匹配全部成员。
+ */
+export function pgrepGroup(pgid: number): string[] {
+  if (!Number.isInteger(pgid) || pgid <= 1) return [];
+  try {
+    const out = execFileSync("pgrep", ["-g", String(pgid)], { encoding: "utf8" });
+    return out.split("\n").filter((line) => line.trim() !== "");
+  } catch {
+    // pgrep 退出码 1 = 没有匹配
+    return [];
+  }
 }
