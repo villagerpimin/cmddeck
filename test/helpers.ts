@@ -12,6 +12,8 @@ import type { InstanceConfig, InstanceDeps } from "../src/supervisor/instance.ts
 import { launch, stopGroup } from "../src/supervisor/launcher.ts";
 import type { Launched, LaunchSpec } from "../src/supervisor/launcher.ts";
 import { InstanceLogger } from "../src/supervisor/logger.ts";
+import { RpcClient, RpcServer } from "../src/supervisor/ipc.ts";
+import type { RpcHandlers } from "../src/supervisor/ipc.ts";
 
 /** 等待 ms 毫秒 */
 export function sleep(ms: number): Promise<void> {
@@ -154,4 +156,27 @@ export function mk(
     prior: recOver ? rec(recOver) : undefined,
   };
   return new Instance(cfg, deps);
+}
+
+/**
+ * 起一对真实的 RpcServer / RpcClient，socket 落在临时目录。
+ * close() 先关客户端再关服务端：反过来会让客户端 pending 的请求永远等不到响应。
+ */
+export async function fixture(
+  handlers: RpcHandlers,
+): Promise<{ srv: RpcServer; sock: string; cli: RpcClient; close: () => Promise<void> }> {
+  const sock = join(await mkTmpDir(), "s.sock");
+  const srv = new RpcServer(handlers);
+  await srv.listen(sock);
+  const cli = new RpcClient(sock);
+  await cli.connect();
+  return {
+    srv,
+    sock,
+    cli,
+    close: async () => {
+      await cli.close();
+      await srv.close();
+    },
+  };
 }
