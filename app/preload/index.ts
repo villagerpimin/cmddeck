@@ -23,6 +23,13 @@ const api = {
     ipcRenderer.on("cmddeck:status", handler);
     return () => { ipcRenderer.off("cmddeck:status", handler); };
   },
+
+  /** 主进程按下 Cmd+K 时通知 renderer 打开搜索面板 */
+  onFocusSearch: (cb: () => void): (() => void) => {
+    const handler = (): void => { cb(); };
+    ipcRenderer.on("cmddeck:focus-search", handler);
+    return () => { ipcRenderer.off("cmddeck:focus-search", handler); };
+  },
 };
 
 contextBridge.exposeInMainWorld("cmddeck", api);

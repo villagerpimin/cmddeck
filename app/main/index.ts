@@ -1,15 +1,40 @@
-import { app, BrowserWindow, ipcMain, shell } from "electron";
+import {
+  app,
+  BrowserWindow,
+  globalShortcut,
+  ipcMain,
+  Menu,
+  nativeImage,
+  shell,
+  Tray,
+} from "electron";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { SupervisorBridge } from "./bridge.ts";
+import { buildTrayMenu, hasAlert, trayTooltip, type TrayInstance, type TrayMenuItem } from "./tray-menu.ts";
 import { dataHome } from "../../src/shared/home.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
+/**
+ * 22×22 的托盘图标，内联 base64：不依赖构建产物里的图片文件，
+ * 打包进 asar 之后路径不会变。normal 用 template image 跟随菜单栏主题变色，
+ * alert 用固定红色（template 会把颜色压成黑/白，红色告警就没了）。
+ */
+const TRAY_NORMAL =
+  "iVBORw0KGgoAAAANSUhEUgAAABYAAAAWCAYAAADEtGw7AAAAeklEQVR4nL3UyQ3AIAxEURqiGJpxMy6QMj4XckFAWDIZyReEngQGByAoSoKuwhEwwGtZXTuGE5AZJ9c9W7BPwDa+Cu+gQ7x3/NOkGTy707fkERwv0CexB9sHsPXgk6a18V9h2VXImid7btIPIvvS0iEkHZvSQX9VMrgAL0yOZwRwTSkAAAAASUVORK5CYII=";
+const TRAY_ALERT =
+  "iVBORw0KGgoAAAANSUhEUgAAABYAAAAWCAYAAADEtGw7AAAAgUlEQVR4nL3UwQ3AIAgFUBdiEk6GXVjG+YhjtBe9NGJF+3v4F2NeIgjJhBMiEHQVJhNWEy4t2s624WzC1YQvJ7XdCcFlAj5TVuEI6uKj50fRnjyDZzV9S/VgOkB7aATrB7CO4J2muU38BYaVAtY82HeDDghspKFLCLo2oYv+KDD4Bkx2w5L9QEq5AAAAAElFTkSuQmCC";
+
 let win: BrowserWindow | null = null;
 let bridge: SupervisorBridge | null = null;
+let tray: Tray | null = null;
+/** 关窗只是隐藏；只有真正退出（Cmd+Q / 托盘退出）才走 close */
+let quitting = false;
+/** 托盘菜单用的实例缓存：由 state 事件维护，首次启动时拉一次全量 */
+const trayInstances = new Map<string, TrayInstance>();
 
-function createWindow(): BrowserWindow {
+function makeWindow(): BrowserWindow {
   const w = new BrowserWindow({
     width: 1180,
     height: 760,
@@ -23,14 +48,20 @@ function createWindow(): BrowserWindow {
       preload: join(here, "../preload/index.mjs"),
       contextIsolation: true,
       nodeIntegration: false,
-      // preload 用 ESM + import，必须关沙箱
       sandbox: false,
     },
   });
 
   w.once("ready-to-show", () => { w.show(); });
 
-  // 外链一律交给系统浏览器，不在应用内开新窗口
+  // 关窗 = 隐藏，命令继续跑（spec §13）
+  w.on("close", (e) => {
+    if (!quitting) {
+      e.preventDefault();
+      w.hide();
+    }
+  });
+
   w.webContents.setWindowOpenHandler(({ url }) => {
     void shell.openExternal(url);
     return { action: "deny" };
@@ -43,8 +74,6 @@ function createWindow(): BrowserWindow {
     void w.loadFile(join(here, "../renderer/index.html"));
   }
 
-  // 冒烟模式：把渲染后的 DOM 文本打到 stdout 再退出，用于 CI / 自动化断言。
-  // 只看「进程没崩」不足以证明 UI 真的渲染了、IPC 真的通了。
   if (process.env.CMDECK_SMOKE === "1") {
     w.webContents.once("did-finish-load", () => {
       setTimeout(() => {
@@ -65,18 +94,90 @@ function createWindow(): BrowserWindow {
   return w;
 }
 
+function trayImage(): Electron.NativeImage {
+  const alert = hasAlert([...trayInstances.values()]);
+  const img = nativeImage.createFromDataURL(`data:image/png;base64,${alert ? TRAY_ALERT : TRAY_NORMAL}`);
+  if (!alert) img.setTemplateImage(true);
+  return img;
+}
+
+function toTemplateItem(item: TrayMenuItem): Electron.MenuItemConstructorOptions {
+  if (item.type === "separator") return { type: "separator" };
+  return {
+    label: item.label ?? "",
+    enabled: item.enabled ?? true,
+    click: () => { void onTrayClick(item.id ?? ""); },
+  };
+}
+
+async function onTrayClick(id: string): Promise<void> {
+  if (id === "quit") {
+    quitting = true;
+    app.quit();
+    return;
+  }
+  if (id === "show") {
+    win?.show();
+    win?.focus();
+    return;
+  }
+  if (id.startsWith("stop:")) {
+    const instanceId = id.slice("stop:".length);
+    try {
+      await bridge?.request("instances.stop", { instanceId });
+    } catch (err) {
+      console.error("托盘停止失败:", err);
+    }
+    refreshTray();
+  }
+}
+
+function refreshTray(): void {
+  if (tray === null) return;
+  const input = { instances: [...trayInstances.values()], windowVisible: win?.isVisible() ?? false };
+  tray.setImage(trayImage());
+  tray.setToolTip(trayTooltip(input));
+  tray.setContextMenu(Menu.buildFromTemplate(buildTrayMenu(input).map(toTemplateItem)));
+}
+
 async function bootstrap(): Promise<void> {
-  const sockPath = join(dataHome(), "supervisor.sock");
   bridge = new SupervisorBridge({
-    sockPath,
+    sockPath: join(dataHome(), "supervisor.sock"),
     onEvent: (event) => {
       win?.webContents.send("cmddeck:event", event);
+      const type = event.type;
+      const id = event.instanceId;
+      if (type === "state" && typeof id === "string") {
+        const prev = trayInstances.get(id);
+        const state = typeof event.state === "string" ? event.state : (prev?.state ?? "stopped");
+        trayInstances.set(id, {
+          instanceId: id,
+          label: prev?.label ?? id,
+          state,
+        });
+        refreshTray();
+      }
     },
     onStatus: (status) => {
       win?.webContents.send("cmddeck:status", status);
+      if (status === "disconnected") {
+        trayInstances.clear();
+        refreshTray();
+      }
     },
   });
   await bridge.start();
+
+  // 首次拉一次全量，否则托盘要等到第一个 state 事件才有内容
+  try {
+    const snap = await bridge.request<{ instances: Record<string, { state: string }> }>("instances.list");
+    for (const [id, st] of Object.entries(snap.instances)) {
+      trayInstances.set(id, { instanceId: id, label: id, state: st.state });
+    }
+    refreshTray();
+  } catch {
+    refreshTray();
+  }
 }
 
 ipcMain.handle("cmddeck:status", () => bridge?.currentStatus() ?? "disconnected");
@@ -84,23 +185,43 @@ ipcMain.handle("cmddeck:status", () => bridge?.currentStatus() ?? "disconnected"
 ipcMain.handle("cmddeck:request", async (_e, method: unknown, params: unknown) => {
   if (typeof method !== "string") throw new Error("非法方法名");
   if (bridge === null) throw new Error("supervisor 未运行");
-  return bridge.request(method, params);
+  const result = await bridge.request(method, params);
+  // 改动命令之后托盘的名字也该跟着变
+  if (method === "commands.upsert" || method === "commands.delete") refreshTray();
+  return result;
 });
 
 void app.whenReady().then(async () => {
-  win = createWindow();
+  win = makeWindow();
   await bootstrap();
 
+  tray = new Tray(trayImage());
+  refreshTray();
+  tray.on("click", () => {
+    win?.show();
+    win?.focus();
+  });
+
+  // Cmd+K：唤起窗口并让 renderer 打开搜索面板
+  globalShortcut.register("CommandOrControl+K", () => {
+    if (win === null) return;
+    win.show();
+    win.focus();
+    win.webContents.send("cmddeck:focus-search");
+  });
+
   app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0) win = createWindow();
+    if (BrowserWindow.getAllWindows().length === 0) win = makeWindow();
+    else win?.show();
   });
 });
 
-app.on("window-all-closed", () => {
-  // 关窗即退出 UI；supervisor 与命令继续由 launchd / 自带进程管理
-  if (process.platform !== "darwin") app.quit();
-});
-
 app.on("before-quit", () => {
+  quitting = true;
   void bridge?.close();
+});
+app.on("will-quit", () => { globalShortcut.unregisterAll(); });
+app.on("window-all-closed", () => {
+  // macOS 上关窗不退出应用（窗口只是隐藏）；其他平台保持默认行为
+  if (process.platform !== "darwin") app.quit();
 });

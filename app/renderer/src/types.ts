@@ -46,6 +46,7 @@ export interface CmdDeckApi {
   status(): Promise<"connected" | "disconnected">;
   onEvent(cb: (event: Record<string, unknown>) => void): () => void;
   onStatus(cb: (status: "connected" | "disconnected") => void): () => void;
+  onFocusSearch(cb: () => void): () => void;
 }
 
 declare global {
