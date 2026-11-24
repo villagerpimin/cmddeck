@@ -1,6 +1,8 @@
 import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { parseConfig } from "../src/shared/schema.ts";
+import type { CommandDef, ProfileDef } from "../src/shared/types.ts";
 
 /** 等待 ms 毫秒 */
 export function sleep(ms: number): Promise<void> {
@@ -32,4 +34,17 @@ export async function mkTmpHome(cfg: Record<string, unknown> = {}): Promise<stri
   // JSON 是 YAML 1.2 的子集，yaml.parse 可直接解析，免去手写 YAML 字符串转义
   await writeFile(join(dir, "commands.yaml"), JSON.stringify({ version: 1, ...cfg }), "utf8");
   return dir;
+}
+
+/** 造一个字段齐全的 CommandDef：走 parseConfig，避免手写 30 个字段 */
+export function def(over: Partial<CommandDef> = {}): CommandDef {
+  return parseConfig({
+    version: 1,
+    commands: [{ id: "x", name: "x", cmd: "echo", cwd: "/tmp", ...over }],
+  }).commands[0];
+}
+
+/** 造一个 ProfileDef：默认 default profile，vars 为空 */
+export function profile(over: Partial<ProfileDef> = {}): ProfileDef {
+  return { id: "default", name: "default", vars: {}, files: [], ...over };
 }
