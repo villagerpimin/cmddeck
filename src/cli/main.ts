@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { dataHome } from "../shared/home.ts";
 import { RpcClient } from "../supervisor/ipc.ts";
+import { install, plistPath, uninstall } from "../supervisor/launchd.ts";
 
 /** list 表格里用到的实例字段：只读展示需要的部分，权威状态在 supervisor */
 interface StatusLike {
@@ -17,6 +18,8 @@ const USAGE = `用法：cmddeckctl <子命令> [参数]
   stop <instanceId> [--force]    停止实例；--force 跳过宽限期
   restart <instanceId>           重启实例
   logs <instanceId> [--follow]   打印日志尾部；--follow 持续输出新日志
+  install [--dry-run]            注册到 launchd（登录后自动运行）；--dry-run 只打印 plist
+  uninstall                      从 launchd 移除
 `;
 
 function stdout(text: string): void {
@@ -76,6 +79,28 @@ async function printLogs(cli: RpcClient, instanceId: string, follow: boolean): P
 }
 
 /**
+ * install：写 launchd plist。
+ * --dry-run 只把将要写入的内容打出来（验收脚本靠它验渲染，不真注册）。
+ */
+async function printInstall(dryRun: boolean): Promise<number> {
+  const r = await install({ dryRun });
+  if (dryRun) {
+    stdout(`# --dry-run：未写入 ${plistPath()}\n${r.plist}`);
+    return 0;
+  }
+  stdout(`已注册（${plistPath()}）：登录后自动运行\n`);
+  return 0;
+}
+
+/** uninstall：删掉 plist；不存在也当成功 */
+async function printUninstall(): Promise<number> {
+  const target = plistPath();
+  await uninstall();
+  stdout(`已移除（${target}）\n`);
+  return 0;
+}
+
+/**
  * cmddeckctl 入口。纯函数：只返回退出码，不调用 process.exit，方便测试直接调用。
  *
  * connectFn 可注入（测试用）；默认连 <dataHome>/supervisor.sock。
@@ -93,11 +118,25 @@ export async function runCli(
     stdout(USAGE);
     return 2;
   }
-  if (!["list", "start", "stop", "restart", "logs"].includes(command)) {
+  if (!["list", "start", "stop", "restart", "logs", "install", "uninstall"].includes(command)) {
     stderr(`未知子命令：${command}\n`);
     stdout(USAGE);
     return 2;
   }
+
+  // install / uninstall 只碰本地 plist，不连 supervisor（supervisor 没在跑时也要能注册）
+  if (command === "install" || command === "uninstall") {
+    try {
+      if (command === "install") {
+        return await printInstall(flags.has("--dry-run"));
+      }
+      return await printUninstall();
+    } catch (err) {
+      stderr(`${err instanceof Error ? err.message : String(err)}\n`);
+      return 1;
+    }
+  }
+
   if (command !== "list" && instanceId === undefined) {
     stderr(`缺少 instanceId\n`);
     stdout(USAGE);

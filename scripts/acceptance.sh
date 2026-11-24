@@ -26,5 +26,16 @@ ctl start once/default
 sleep 1
 ctl list | grep -q "once/default *stopped" || fail "once 未落 stopped"
 ctl logs once/default | grep -q done || fail "once 日志缺 done"
+
+# launchd 只验渲染，不真注册（真注册会写 ~/Library/LaunchAgents）
+export CMDECK_LAUNCHD_DIR="$HOME_DIR/LaunchAgents"
+ctl install --dry-run | grep -q 'KeepAlive' || fail "install --dry-run 输出缺 KeepAlive"
+ctl install --dry-run | grep -q 'SuccessfulExit' || fail "install --dry-run 输出缺 SuccessfulExit"
+[ -f "$CMDECK_LAUNCHD_DIR/com.local.cmddeck.supervisor.plist" ] && fail "--dry-run 不该写 plist"
+ctl install >/dev/null || fail "install 失败"
+[ -f "$CMDECK_LAUNCHD_DIR/com.local.cmddeck.supervisor.plist" ] || fail "install 没写出 plist"
+ctl uninstall >/dev/null || fail "uninstall 失败"
+[ -f "$CMDECK_LAUNCHD_DIR/com.local.cmddeck.supervisor.plist" ] && fail "uninstall 没删掉 plist"
+
 kill "$SUP"; wait "$SUP" || fail "supervisor SIGTERM 退出码非 0（优雅停机必须是 0）"
 echo "ACCEPTANCE OK"

@@ -1,7 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { runCli } from "../src/cli/main.ts";
-import { capture, fakeClient } from "./helpers.ts";
+import { LABEL } from "../src/supervisor/launchd.ts";
+import { capture, fakeClient, mkTmpDir } from "./helpers.ts";
 
 test("list 输出实例与状态", async () => {
   const out = await capture(() => runCli(["list"], () => Promise.resolve(fakeClient())));
@@ -40,4 +43,31 @@ test("logs 先拉尾部；不带 --follow 时不订阅", async () => {
 test("连接失败返回 1", async () => {
   const code = await runCli(["list"], () => Promise.reject(new Error("ENOENT")));
   assert.equal(code, 1);
+});
+
+test("install --dry-run 打印 plist 且不写文件（不需要 supervisor 在跑）", async () => {
+  const dir = join(await mkTmpDir(), "LaunchAgents");
+  const original = process.env.CMDECK_LAUNCHD_DIR;
+  process.env.CMDECK_LAUNCHD_DIR = dir;
+  try {
+    const out = await capture(() => runCli(["install", "--dry-run"]));
+    assert.match(out, /KeepAlive/);
+    assert.match(out, /RunAtLoad/);
+    assert.equal(existsSync(join(dir, `${LABEL}.plist`)), false);
+  } finally {
+    if (original === undefined) delete process.env.CMDECK_LAUNCHD_DIR;
+    else process.env.CMDECK_LAUNCHD_DIR = original;
+  }
+});
+test("uninstall 打印已移除（不需要 supervisor 在跑）", async () => {
+  const dir = join(await mkTmpDir(), "LaunchAgents");
+  const original = process.env.CMDECK_LAUNCHD_DIR;
+  process.env.CMDECK_LAUNCHD_DIR = dir;
+  try {
+    const out = await capture(() => runCli(["uninstall"]));
+    assert.match(out, /已移除/);
+  } finally {
+    if (original === undefined) delete process.env.CMDECK_LAUNCHD_DIR;
+    else process.env.CMDECK_LAUNCHD_DIR = original;
+  }
 });
