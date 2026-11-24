@@ -41,12 +41,25 @@ export type SupervisorEvent =
   | ({ seq: number } & LogEvent)
   | { type: "health"; instanceId: string; healthy: boolean; detail?: string; seq: number };
 
+/** supervisor 进程状态：连接态 + 是否本次界面拉起（决定能不能「停止」） */
+export interface SupervisorInfo {
+  connected: boolean;
+  managedPid: number | null;
+  starting: boolean;
+  error: string | null;
+  lastExitCode: number | null;
+  logFile: string | null;
+}
+
 export interface CmdDeckApi {
   request<T>(method: string, params?: unknown): Promise<T>;
   status(): Promise<"connected" | "disconnected">;
   onEvent(cb: (event: Record<string, unknown>) => void): () => void;
   onStatus(cb: (status: "connected" | "disconnected") => void): () => void;
   onFocusSearch(cb: () => void): () => void;
+  supervisorInfo(): Promise<SupervisorInfo>;
+  startSupervisor(): Promise<{ started: boolean; error: string | null }>;
+  stopSupervisor(): Promise<{ stopped: boolean; error: string | null }>;
 }
 
 declare global {

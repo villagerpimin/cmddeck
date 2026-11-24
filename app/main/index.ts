@@ -11,6 +11,7 @@ import {
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { SupervisorBridge } from "./bridge.ts";
+import { SupervisorProcess } from "./supervisor-process.ts";
 import { buildTrayMenu, hasAlert, trayTooltip, type TrayInstance, type TrayMenuItem } from "./tray-menu.ts";
 import { dataHome } from "../../src/shared/home.ts";
 
@@ -28,6 +29,8 @@ const TRAY_ALERT =
 
 let win: BrowserWindow | null = null;
 let bridge: SupervisorBridge | null = null;
+/** 由界面拉起/停止的 supervisor；启动它的 pid 决定 UI 能不能「停止」 */
+let supervisorProc: SupervisorProcess | null = null;
 let tray: Tray | null = null;
 /** 关窗只是隐藏；只有真正退出（Cmd+Q / 托盘退出）才走 close */
 let quitting = false;
@@ -141,8 +144,15 @@ function refreshTray(): void {
 }
 
 async function bootstrap(): Promise<void> {
+  const sockPath = join(dataHome(), "supervisor.sock");
+  supervisorProc = new SupervisorProcess({ sockPath });
+  // 先把桥建好、窗口出来，再在后台把 supervisor 拉起来：启动耗时不拖住界面。
+  // 已在跑（launchd / 手动）时 start() 只探测不 spawn，不会抢别人的实例。
+  // CMDECK_NO_AUTOSTART=1 可关掉自动拉起，便于「只想看日志」的场景。
+  if (process.env.CMDECK_NO_AUTOSTART !== "1") void supervisorProc.start();
+
   bridge = new SupervisorBridge({
-    sockPath: join(dataHome(), "supervisor.sock"),
+    sockPath,
     onEvent: (event) => {
       win?.webContents.send("cmddeck:event", event);
       const type = event.type;
@@ -179,6 +189,28 @@ async function bootstrap(): Promise<void> {
     refreshTray();
   }
 }
+
+/** 界面顶部状态条：连接状态由 bridge 给，能不能「停止」由是否本次拉起决定 */
+ipcMain.handle("cmddeck:supervisor-info", () => ({
+  connected: (bridge?.currentStatus() ?? "disconnected") === "connected",
+  managedPid: supervisorProc?.managedPid ?? null,
+  starting: supervisorProc?.isStarting ?? false,
+  error: supervisorProc?.error ?? null,
+  lastExitCode: supervisorProc?.lastExitCode ?? null,
+  logFile: supervisorProc?.logFile ?? null,
+}));
+
+ipcMain.handle("cmddeck:supervisor-start", async () => {
+  if (supervisorProc === null) throw new Error("supervisor 启动器未初始化");
+  const started = await supervisorProc.start();
+  return { started, error: supervisorProc.error };
+});
+
+ipcMain.handle("cmddeck:supervisor-stop", async () => {
+  if (supervisorProc === null) throw new Error("supervisor 启动器未初始化");
+  const stopped = await supervisorProc.stop();
+  return { stopped, error: supervisorProc.error };
+});
 
 ipcMain.handle("cmddeck:status", () => bridge?.currentStatus() ?? "disconnected");
 
@@ -219,6 +251,8 @@ void app.whenReady().then(async () => {
 app.on("before-quit", () => {
   quitting = true;
   void bridge?.close();
+  // 只解绑引用：supervisor 必须活过 GUI 退出，常驻任务才不会跟界面一起死
+  supervisorProc?.dispose();
 });
 app.on("will-quit", () => { globalShortcut.unregisterAll(); });
 app.on("window-all-closed", () => {

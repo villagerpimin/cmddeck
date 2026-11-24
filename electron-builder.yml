@@ -1,17 +1,19 @@
-# 只打 GUI：supervisor / cmddeckctl 是独立进程，通过 unix socket 与界面通信，
-# 不需要跟着 .app 一起分发，也就不必为 Electron ABI 重编 node-pty。
+# GUI 会自己拉起 supervisor（app/main/supervisor-process.ts），所以 supervisor
+# 的构建产物随包分发；cmddeckctl 仍是仓库里的开发者工具，不进 dmg。
 appId: com.local.cmddeck
 productName: CmdDeck
 
 directories:
   output: release
 
-# 只带构建产物，源码与测试不进包
 files:
   - out/**/*
   - package.json
-  # node-pty 只在 supervisor 进程里用，GUI 不加载
-  - "!node_modules/node-pty/**"
+
+# node-pty 是 native 模块：.node 与 spawn-helper 不能待在 asar 里，
+# 必须解到 app.asar.unpacked，否则 GUI 拉起的 supervisor 加载不了 pty。
+asarUnpack:
+  - node_modules/node-pty/**
 
 asar: true
 npmRebuild: false

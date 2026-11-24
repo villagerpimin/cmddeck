@@ -69,21 +69,7 @@ commands:
 
 ## 启动
 
-### 1. supervisor
-
-```bash
-npm run supervisor          # 前台
-# 或常驻：
-nohup node src/supervisor/main.ts > /tmp/cmddeck-supervisor.log 2>&1 &
-```
-
-注册到 launchd（登录自启 + 崩溃自动拉起）：
-
-```bash
-node src/cli/main.ts install
-```
-
-### 2. GUI
+### GUI（推荐）
 
 ```bash
 npm run dev                 # 开发模式（HMR）
@@ -91,7 +77,25 @@ npm run build && npm start  # 生产构建后预览
 npm run dist                # 打 dmg → release/CmdDeck-<ver>-arm64.dmg
 ```
 
-关掉窗口命令继续跑（窗口隐藏到托盘）；supervisor 与命令都不受影响。
+打开窗口就连 supervisor，**没在跑会自动拉起一个**，顶部状态条显示 `已连接 · pid N`。
+不需要先开终端挂后台进程。点「停止 supervisor」走它的优雅退出：先停常驻命令、flush 状态、释放锁。
+`CMDECK_NO_AUTOSTART=1` 可关掉自动拉起（只想看日志时用）。
+
+GUI 拉起的 supervisor 是**独立进程组**（detached + unref）：关窗、退出应用都不带走它，
+常驻任务照跑；下次打开 GUI 直接连上。它只管自己拉起的那个进程——
+launchd 或你在终端里起的 supervisor，界面只连不杀。
+
+supervisor 的 stdout/stderr 落在 `~/Library/Logs/CmdDeck/supervisor.log`，
+启动失败时窗口顶部会带出路径。
+
+### 终端（可选）
+
+想让 supervisor 在不开 GUI 时也自启，注册到 launchd（登录自启 + 崩溃重拉）：
+
+```bash
+node src/cli/main.ts install
+npm run supervisor            # 或者前台跑一个
+```
 
 界面分四栏 tab：**概览**（状态/pid/健康/运行时长）、**配置**（按 `profiles[].files` 出子 tab，CodeMirror 编辑，外部改动会提示冲突）、**备注**（Markdown，双击编辑，`[[id]]` 跳转）、**日志**（增量流）。
 `Cmd+K` 打开命令面板；配置保存后若实例在跑，会提示「需要重启才生效」。
@@ -121,6 +125,7 @@ node src/cli/main.ts uninstall
 - **崩溃恢复**：`pty` 实例重启前必先确认旧进程组消失；`pipe` 实例按 `pid + 启动时间 + 日志 fd` 四项校验接管。
 - **不误杀别人的进程**：不归本 supervisor 的进程组一个信号都不发；身份无法确认时宁可报错不启动。
 - **健康检查**：`tcp` / `http` / `process`，连续失败标 `unhealthy`，只标注不自动重启。
+- **GUI 托管 supervisor 而不接管它**：只拉起、只连、只停自己 spawn 的那个进程；已在跑（launchd / 终端）时只探测不重复启动，也不会给它发任何信号。子进程 detached + unref，退出 GUI 不会带走常驻任务。
 - **改 YAML 绝不重建文档**：一律在既有 `Document` 上原位改节点，注释与未知字段原样保留；只写调用方显式给出的键，补出来的默认值不落盘。
 - **写盘两道闸**：mtime 冲突检测（不对就不覆盖）+ 写前跑一遍 `parseConfig` 校验（不过就一个字节都不写）。
 - **文件写入白名单**：只允许写各 profile 的 `files[]` 与 `notesFile`；越界路径**读**可以，**写**一律拒绝。
@@ -128,7 +133,7 @@ node src/cli/main.ts uninstall
 ## 开发
 
 ```bash
-npm test          # 220 条测试（supervisor / 配置读写 / GUI bridge / 纯函数）
+npm test          # 225 条测试（supervisor / 配置读写 / GUI bridge / 进程拉起 / 纯函数）
 npm run typecheck # supervisor 与 app 两套 tsconfig
 ./scripts/acceptance.sh   # 端到端验收：真启停一个实例、检查无残留进程组
 ```

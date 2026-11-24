@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import type { CommandInfo, InstanceStatus } from "./types.ts";
+import type { CommandInfo, InstanceStatus, SupervisorInfo } from "./types.ts";
 import type { CommandsListResult } from "./lib/api.ts";
 import { errText, rpc } from "./lib/api.ts";
 import CommandForm from "./components/CommandForm.tsx";
@@ -78,6 +78,9 @@ export default function App() {
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [files, setFiles] = useState<string[]>([]);
   const [activeFile, setActiveFile] = useState<string | null>(null);
+  /** supervisor 进程视角的状态：连接态由 status 给，能不能「停止」看 managedPid */
+  const [sup, setSup] = useState<SupervisorInfo | null>(null);
+  const [supBusy, setSupBusy] = useState(false);
 
   const refresh = useCallback(async (): Promise<void> => {
     try {
@@ -134,6 +137,53 @@ export default function App() {
     setLog("");
     void rpc.tail(selected).then((r) => { setLog(decodeLog(r.data)); }).catch(() => { setLog(""); });
   }, [selected, status]);
+
+  // supervisor 进程状态轮询：启动要经历「未运行 → 启动中 → 已连接」，
+  // 光靠 status 事件看不到中间态，1.5s 一次 IPC 足够且开销可忽略。
+  useEffect(() => {
+    let alive = true;
+    const tick = async (): Promise<void> => {
+      try {
+        const info = await window.cmddeck.supervisorInfo();
+        if (alive) setSup(info);
+      } catch {
+        // 主进程还没装好 handler 时忽略，下一 tick 再试
+      }
+    };
+    void tick();
+    const timer = setInterval(() => { void tick(); }, 1500);
+    return () => { alive = false; clearInterval(timer); };
+  }, []);
+
+  const startSupervisor = useCallback(async (): Promise<void> => {
+    setSupBusy(true);
+    setError(null);
+    try {
+      const r = await window.cmddeck.startSupervisor();
+      if (r.error !== null) setError(r.error);
+      setSup(await window.cmddeck.supervisorInfo());
+    } catch (err) {
+      setError(errText(err));
+    } finally {
+      setSupBusy(false);
+    }
+  }, []);
+
+  const stopSupervisor = useCallback(async (): Promise<void> => {
+    if (!window.confirm("停止 supervisor？它管的常驻命令都会一起停掉。")) return;
+    setSupBusy(true);
+    setError(null);
+    try {
+      const r = await window.cmddeck.stopSupervisor();
+      if (r.error !== null) setError(r.error);
+      setSup(await window.cmddeck.supervisorInfo());
+      await refresh();
+    } catch (err) {
+      setError(errText(err));
+    } finally {
+      setSupBusy(false);
+    }
+  }, [refresh]);
 
   // Cmd+K：托盘菜单与快捷键都走这个面板
   useEffect(() => {
@@ -234,7 +284,26 @@ export default function App() {
     <div className="app">
       <header className="titlebar">
         <span className="brand">CmdDeck</span>
-        <span className={`conn ${status}`}>{status === "connected" ? "已连接" : "supervisor 未运行"}</span>
+        <span className={`conn ${status}`}>
+          {status === "connected"
+            ? (sup?.managedPid != null ? `已连接 · pid ${sup.managedPid}` : "已连接")
+            : (sup?.starting === true ? "supervisor 启动中…" : "supervisor 未运行")}
+        </span>
+        {status !== "connected" && (
+          <button
+            className="mini"
+            disabled={supBusy || sup?.starting === true}
+            onClick={() => { void startSupervisor(); }}
+            title={sup?.logFile ?? undefined}
+          >
+            {supBusy || sup?.starting === true ? "启动中…" : "启动 supervisor"}
+          </button>
+        )}
+        {status === "connected" && sup?.managedPid != null && (
+          <button className="mini" disabled={supBusy} onClick={() => { void stopSupervisor(); }}>
+            停止 supervisor
+          </button>
+        )}
         <span className="spacer" />
         <button className="mini" onClick={() => { setPaletteOpen(true); }} title="Cmd+K">搜索</button>
         <button className="mini" onClick={() => { setEditing(null); }}>新建命令</button>

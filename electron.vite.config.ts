@@ -9,7 +9,15 @@ export default defineConfig({
     plugins: [externalizeDepsPlugin()],
     build: {
       outDir: resolve("out/main"),
-      lib: { entry: resolve("app/main/index.ts") },
+      // 两个入口：index 是 Electron 主进程，supervisor 是独立常驻进程。
+      // supervisor 由 GUI 用 ELECTRON_RUN_AS_NODE 拉起（见 app/main/supervisor-process.ts），
+      // 用户不需要在终端里挂着它。
+      lib: {
+        entry: {
+          index: resolve("app/main/index.ts"),
+          supervisor: resolve("src/supervisor/main.ts"),
+        },
+      },
     },
   },
   preload: {

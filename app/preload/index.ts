@@ -30,6 +30,31 @@ const api = {
     ipcRenderer.on("cmddeck:focus-search", handler);
     return () => { ipcRenderer.off("cmddeck:focus-search", handler); };
   },
+
+  /** supervisor 的进程状态：连接与否、是不是本次界面拉起的、错误、日志路径 */
+  supervisorInfo: (): Promise<{
+    connected: boolean;
+    managedPid: number | null;
+    starting: boolean;
+    error: string | null;
+    lastExitCode: number | null;
+    logFile: string | null;
+  }> => ipcRenderer.invoke("cmddeck:supervisor-info") as Promise<{
+    connected: boolean;
+    managedPid: number | null;
+    starting: boolean;
+    error: string | null;
+    lastExitCode: number | null;
+    logFile: string | null;
+  }>,
+
+  /** 拉起 supervisor（已在跑则直接返回 started:false） */
+  startSupervisor: (): Promise<{ started: boolean; error: string | null }> =>
+    ipcRenderer.invoke("cmddeck:supervisor-start") as Promise<{ started: boolean; error: string | null }>,
+
+  /** 停掉本次界面拉起的 supervisor；不是本次拉起的返回 stopped:false */
+  stopSupervisor: (): Promise<{ stopped: boolean; error: string | null }> =>
+    ipcRenderer.invoke("cmddeck:supervisor-stop") as Promise<{ stopped: boolean; error: string | null }>,
 };
 
 contextBridge.exposeInMainWorld("cmddeck", api);
