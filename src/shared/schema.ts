@@ -90,12 +90,20 @@ function defaultProfile(): ProfileDef {
   return { id: "default", name: "default", vars: {}, files: [] };
 }
 
-/** 引用完整性校验：command id 重复、group / dependsOn 指向不存在的 id */
+/**
+ * 引用完整性校验：command id 重复、group 不存在、dependsOn 指向不存在的目标。
+ * dependsOn 按 spec §10 支持两种写法：commandId（任一 profile 即可）与 instanceId（`cmd/profile`）。
+ */
 function validateReferences(data: z.infer<typeof configSchema>): void {
   const commandIds = new Set<string>();
+  // 展开后的实例 id 集合：未声明 profiles 时按 default profile 记
+  const instanceIds = new Set<string>();
   for (const c of data.commands) {
     if (commandIds.has(c.id)) throw new ConfigError(`command id 重复：${c.id}`);
     commandIds.add(c.id);
+    for (const p of c.profiles.length > 0 ? c.profiles : [{ id: "default" }]) {
+      instanceIds.add(`${c.id}/${p.id}`);
+    }
   }
   const groupIds = new Set(data.groups.map((g) => g.id));
   for (const c of data.commands) {
@@ -103,8 +111,10 @@ function validateReferences(data: z.infer<typeof configSchema>): void {
       throw new ConfigError(`command ${c.id} 的 group "${c.group}" 不存在`);
     }
     for (const dep of c.dependsOn) {
-      if (!commandIds.has(dep)) {
-        throw new ConfigError(`command ${c.id} 的 dependsOn "${dep}" 不存在`);
+      // command/profile 形式的依赖必须精确命中实例；裸命令名命中命令即可
+      const known = dep.includes("/") ? instanceIds.has(dep) : commandIds.has(dep);
+      if (!known) {
+        throw new ConfigError(`command ${c.id} 的 dependsOn "${dep}" 不存在（既不是命令 id 也不是实例 id）`);
       }
     }
   }
