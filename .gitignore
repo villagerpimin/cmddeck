@@ -9,8 +9,10 @@ yarn-error.log*
 # 构建产物
 dist/
 out/
-build/
+release/
 *.tsbuildinfo
+# 打包图标的中间目录（build/icon.icns 与 icon.png 要进仓库）
+build/icon.iconset/
 
 # 开发期数据（supervisor socket、pid、本地配置）
 .dev-data/

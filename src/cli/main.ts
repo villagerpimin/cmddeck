@@ -1,7 +1,9 @@
 import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { parse as parseYaml } from "yaml";
+import { homedir } from "node:os";
+import { parse as parseYaml, stringify } from "yaml";
+import { parseAliases } from "../shared/importAliases.ts";
 import { dataHome } from "../shared/home.ts";
 import { RpcClient } from "../supervisor/ipc.ts";
 import { install, plistPath, uninstall } from "../supervisor/launchd.ts";
@@ -26,6 +28,7 @@ const USAGE = `用法：cmddeckctl <子命令> [参数]
   add <file.yaml|->              把命令片段（YAML/JSON）写入 commands.upsert；- 表示读 stdin
   group-start <groupId>          按分组顺序启动整组（dependsOn 会先等依赖进入 running）
   group-stop <groupId>           按依赖逆序停止整组
+  import-aliases [--write]       从 ~/.zshrc 生成命令草稿；--write 直接写入
 `;
 
 /** 全部子命令：白名单集中在这里，新增子命令只改这一处 */
@@ -40,6 +43,7 @@ const WRITE_COMMANDS = [
   "add",
   "group-start",
   "group-stop",
+  "import-aliases",
 ];
 
 function stdout(text: string): void {
@@ -165,6 +169,47 @@ async function printGroupStop(cli: RpcClient, groupId: string): Promise<number> 
 }
 
 /**
+ * 从 ~/.zshrc 抓 alias 生成命令草稿。
+ * 默认只打印 YAML 片段（dry run），`--write` 才逐条写进 commands.yaml。
+ * 每条写入前重新取 mtime：自己写的会推进 mtime，用旧值会自己撞自己的冲突检测。
+ */
+async function printImportAliases(cli: RpcClient, write: boolean): Promise<number> {
+  const rcPath = join(homedir(), ".zshrc");
+  let text: string;
+  try {
+    text = await readFile(rcPath, "utf8");
+  } catch {
+    stderr(`读不到 ${rcPath}\n`);
+    return 1;
+  }
+
+  const drafts = parseAliases(text);
+  if (drafts.length === 0) {
+    stdout(`没有可导入的 alias（${rcPath}）\n`);
+    return 0;
+  }
+
+  // cwd 统一落到家目录：alias 多半是全局命令，写死某个项目目录反而会让它跑错地方
+  const cwd = homedir();
+  const fragments = drafts.map((d) => ({ id: d.id, name: d.name, cmd: d.cmd, cwd }));
+
+  if (!write) {
+    stdout(stringify({ commands: fragments }));
+    stdout(`\n共 ${drafts.length} 条草稿。加 --write 写入 commands.yaml。\n`);
+    return 0;
+  }
+
+  let saved = 0;
+  for (const fragment of fragments) {
+    const list = await cli.request<{ mtime: number }>("commands.list");
+    await cli.request("commands.upsert", { command: fragment, expectedMtime: list.mtime });
+    saved += 1;
+  }
+  stdout(`已导入 ${saved} 条命令（来源 ${rcPath}）\n`);
+  return 0;
+}
+
+/**
  * cmddeckctl 入口。纯函数：只返回退出码，不调用 process.exit，方便测试直接调用。
  *
  * connectFn 可注入（测试用）；默认连 <dataHome>/supervisor.sock。
@@ -201,7 +246,8 @@ export async function runCli(
     }
   }
 
-  if (command !== "list" && instanceId === undefined) {
+  // 这几个子命令不需要实例参数
+  if (!["list", "import-aliases"].includes(command) && instanceId === undefined) {
     stderr(`缺少参数（instanceId / groupId / 文件名）\n`);
     stdout(USAGE);
     return 2;
@@ -259,6 +305,8 @@ export async function runCli(
         return await printGroupStart(cli, instanceId as string);
       case "group-stop":
         return await printGroupStop(cli, instanceId as string);
+      case "import-aliases":
+        return await printImportAliases(cli, flags.has("--write"));
       default:
         // 上面的白名单已经挡过，这里不可达
         stderr(`未知子命令：${command}\n`);

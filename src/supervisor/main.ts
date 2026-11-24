@@ -5,7 +5,7 @@ import { dataHome, instanceLogPath, logHome } from "../shared/home.ts";
 import { loadConfig, parseConfig } from "../shared/schema.ts";
 import { buildArgv } from "../shared/template.ts";
 import type { CommandDef, Config, InstanceId, InstanceState, ProfileDef } from "../shared/types.ts";
-import { ConflictError, readDocFile } from "../shared/yaml-doc.ts";
+import { ConflictError, loadDoc, readDocFile } from "../shared/yaml-doc.ts";
 import { ConfigStore } from "./config-store.ts";
 import { groupAlive, matchesIdentity, processIdentity } from "./identity.ts";
 import { Instance } from "./instance.ts";
@@ -523,10 +523,32 @@ export async function main(): Promise<void> {
           group: def.group,
           io: def.io,
         })),
+        // 侧栏分组树要用名字，光有 command.group 拼不出来
+        groups: config.groups.map((g) => ({ id: g.id, name: g.name })),
         // UI 保存时要带这个 expectedMtime；语法错时 configError 非空，用来做顶部常驻告警
         mtime: configStore.mtime(),
         configError,
       }),
+      // 表单预填用：返回该命令在 YAML 里的原始字段（含 UI 不暴露的 restart/health 等），
+      // 保存时把这些原样带回去，才能做到「只改用户动过的键」
+      "commands.get": async (params: any) => {
+        const commandId = requireString(params?.commandId, "commandId");
+        const snapshot = await readDocFile(configPath);
+        const raw = loadDoc(snapshot.text).toJS() as { commands?: Array<Record<string, unknown>> } | null;
+        const command = (raw?.commands ?? []).find((c) => c !== null && c !== undefined && c.id === commandId) ?? null;
+        // 前端要按绝对路径做 files.read/write（写白名单也是按绝对路径判的），一次算好给出去：
+        // profile.files 相对该命令的 cwd 解析，与 allowedWritePaths 保持同一套规则
+        const def = config.commands.find((c) => c.id === commandId);
+        const files: string[] = [];
+        if (def !== undefined) {
+          for (const profile of def.profiles) {
+            for (const file of profile.files) {
+              files.push(isAbsolute(file) ? resolve(file) : resolve(def.cwd, file));
+            }
+          }
+        }
+        return { command, files: [...new Set(files)], mtime: snapshot.mtimeMs };
+      },
       "commands.upsert": async (params: any) => ({
         config: await configStore.upsert(commandInput(params), expectedMtime(params)),
       }),

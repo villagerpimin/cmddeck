@@ -1,7 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import type { CommandInfo, InstanceStatus } from "./types.ts";
+import type { CommandsListResult } from "./lib/api.ts";
+import { errText, rpc } from "./lib/api.ts";
+import CommandForm from "./components/CommandForm.tsx";
+import FileEditor from "./components/FileEditor.tsx";
+import Notes from "./components/Notes.tsx";
+import SearchPalette from "./components/SearchPalette.tsx";
 
 type ConnStatus = "connected" | "disconnected";
+type Tab = "overview" | "config" | "notes" | "log";
 
 /** base64 → utf8 文本；日志事件里 data 是 base64 */
 function decodeLog(data: string): string {
@@ -47,33 +54,47 @@ function uptime(startedAt: string | null): string {
   return `${s}s`;
 }
 
+function firstInstanceId(commands: CommandInfo[]): string | null {
+  const first = commands[0];
+  if (first === undefined) return null;
+  const profile = first.profiles[0];
+  return profile === undefined ? null : `${first.id}/${profile}`;
+}
+
+const EMPTY: CommandsListResult = { commands: [], groups: [], mtime: 0, configError: null };
+
 export default function App() {
   const [status, setStatus] = useState<ConnStatus>("disconnected");
-  const [commands, setCommands] = useState<CommandInfo[]>([]);
+  const [data, setData] = useState<CommandsListResult>(EMPTY);
   const [instances, setInstances] = useState<Record<string, InstanceStatus>>({});
   const [selected, setSelected] = useState<string | null>(null);
+  const [tab, setTab] = useState<Tab>("overview");
   const [log, setLog] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const logBox = useRef<HTMLPreElement | null>(null);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  /** undefined = 不在编辑；null = 新建；string = 编辑该命令 */
+  const [editing, setEditing] = useState<string | null | undefined>(undefined);
+  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  const [files, setFiles] = useState<string[]>([]);
+  const [activeFile, setActiveFile] = useState<string | null>(null);
 
   const refresh = useCallback(async (): Promise<void> => {
     try {
-      const c = await window.cmddeck.request<{ commands: CommandInfo[] }>("commands.list");
-      const i = await window.cmddeck.request<{ instances: Record<string, InstanceStatus> }>("instances.list");
-      setCommands(c.commands);
-      setInstances(i.instances);
+      const c = await rpc.commands();
+      const i = await rpc.instances();
+      setData(c);
+      setInstances(i);
       setError(null);
       setSelected((prev) => prev ?? firstInstanceId(c.commands));
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(errText(err));
     }
   }, []);
 
   useEffect(() => {
     void window.cmddeck.status().then(setStatus);
-    const offStatus = window.cmddeck.onStatus(setStatus);
-    return offStatus;
+    return window.cmddeck.onStatus(setStatus);
   }, []);
 
   useEffect(() => {
@@ -81,21 +102,21 @@ export default function App() {
     void refresh();
   }, [status, refresh]);
 
+  // 配置被外部改动后 supervisor 会推 state 事件，顺手刷新保证侧栏与磁盘一致
   useEffect(() => {
     const off = window.cmddeck.onEvent((e) => {
-      const type = e.type;
-      if (type === "state" && typeof e.instanceId === "string") {
+      if (e.type === "state" && typeof e.instanceId === "string") {
         const id = e.instanceId;
         setInstances((prev) => ({ ...prev, [id]: { ...(prev[id] ?? {}), ...(e as Partial<InstanceStatus>) } as InstanceStatus }));
         return;
       }
-      if (type === "log" && typeof e.instanceId === "string" && typeof e.data === "string") {
-        const id = e.instanceId;
-        if (id !== selected) return;
-        setLog((prev) => (prev + decodeLog(e.data as string)).slice(-200_000));
+      if (e.type === "log" && typeof e.instanceId === "string" && typeof e.data === "string") {
+        if (e.instanceId !== selected) return;
+        const chunk = decodeLog(e.data);
+        setLog((prev) => (prev + chunk).slice(-200_000));
         return;
       }
-      if (type === "health" && typeof e.instanceId === "string") {
+      if (e.type === "health" && typeof e.instanceId === "string") {
         const id = e.instanceId;
         setInstances((prev) => {
           const cur = prev[id];
@@ -111,16 +132,42 @@ export default function App() {
   useEffect(() => {
     if (selected === null || status !== "connected") return;
     setLog("");
-    void window.cmddeck
-      .request<{ offset: number; data: string }>("logs.tail", { instanceId: selected })
-      .then((r) => { setLog(decodeLog(r.data)); })
-      .catch(() => { setLog(""); });
+    void rpc.tail(selected).then((r) => { setLog(decodeLog(r.data)); }).catch(() => { setLog(""); });
   }, [selected, status]);
 
+  // Cmd+K：托盘菜单与快捷键都走这个面板
   useEffect(() => {
-    const el = logBox.current;
-    if (el !== null) el.scrollTop = el.scrollHeight;
-  }, [log]);
+    const off = window.cmddeck.onFocusSearch(() => { setPaletteOpen(true); });
+    const onKey = (e: KeyboardEvent): void => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => { off(); window.removeEventListener("keydown", onKey); };
+  }, []);
+
+  const commandId = selected === null ? null : selected.split("/")[0] ?? null;
+  const command = useMemo(
+    () => (commandId === null ? undefined : data.commands.find((c) => c.id === commandId)),
+    [commandId, data.commands],
+  );
+
+  // 配置 tab 要按 profile.files 出子 tab；路径解析由 supervisor 统一算（与写白名单同一套规则）
+  useEffect(() => {
+    if (tab !== "config" || commandId === null) return;
+    let alive = true;
+    void rpc
+      .getCommand(commandId)
+      .then((r) => {
+        if (!alive) return;
+        setFiles(r.files);
+        setActiveFile((prev) => (prev !== null && r.files.includes(prev) ? prev : r.files[0] ?? null));
+      })
+      .catch(() => { if (alive) setFiles([]); });
+    return () => { alive = false; };
+  }, [tab, commandId, data.mtime]);
 
   const act = useCallback(async (method: string, id: string): Promise<void> => {
     setBusy(id);
@@ -129,89 +176,230 @@ export default function App() {
       await window.cmddeck.request(method, { instanceId: id });
       await refresh();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(errText(err));
     } finally {
       setBusy(null);
     }
   }, [refresh]);
 
-  const rows = useMemo(() => {
-    const out: Array<{ id: string; cmd: CommandInfo; profile: string }> = [];
-    for (const cmd of commands) {
-      for (const profile of cmd.profiles) out.push({ id: `${cmd.id}/${profile}`, cmd, profile });
+  /** 分组树：先按配置里 groups 的顺序，再把配置外的分组（防手写遗漏）补在后面 */
+  const tree = useMemo(() => {
+    const byGroup = new Map<string, CommandInfo[]>();
+    for (const c of data.commands) {
+      const key = c.group ?? "";
+      const arr = byGroup.get(key);
+      if (arr === undefined) byGroup.set(key, [c]); else arr.push(c);
     }
-    return out;
-  }, [commands]);
+    const known = data.groups.map((g) => g.id);
+    const extra = [...byGroup.keys()].filter((k) => k !== "" && !known.includes(k));
+    const order = [...known, ...extra];
+    const sections = order.map((gid) => ({
+      id: gid,
+      name: data.groups.find((g) => g.id === gid)?.name ?? gid,
+      commands: byGroup.get(gid) ?? [],
+      isGroup: true,
+    }));
+    const loose = byGroup.get("");
+    if (loose !== undefined) sections.push({ id: "", name: "未分组", commands: loose, isGroup: false });
+    return sections.filter((s) => s.commands.length > 0 || s.isGroup);
+  }, [data.commands, data.groups]);
 
   const sel = selected !== null ? instances[selected] : undefined;
+  const busyOrIdle = busy !== null;
+
+  function toggleGroup(gid: string): void {
+    setCollapsed((prev) => {
+      const next = new Set(prev);
+      if (next.has(gid)) next.delete(gid); else next.add(gid);
+      return next;
+    });
+  }
+
+  async function removeCommand(id: string): Promise<void> {
+    if (!window.confirm(`删除命令 ${id}？正在运行时会一并停掉。`)) return;
+    setBusy(id);
+    setError(null);
+    try {
+      await rpc.deleteCommand(id, true, data.mtime);
+      setEditing(undefined);
+      await refresh();
+    } catch (err) {
+      setError(errText(err));
+    } finally {
+      setBusy(null);
+    }
+  }
 
   return (
     <div className="app">
       <header className="titlebar">
         <span className="brand">CmdDeck</span>
         <span className={`conn ${status}`}>{status === "connected" ? "已连接" : "supervisor 未运行"}</span>
+        <span className="spacer" />
+        <button className="mini" onClick={() => { setPaletteOpen(true); }} title="Cmd+K">搜索</button>
+        <button className="mini" onClick={() => { setEditing(null); }}>新建命令</button>
       </header>
+
+      {data.configError !== null && (
+        <div className="banner bad">
+          commands.yaml 有错误，沿用的还是上一份可用配置：{data.configError}
+          <button onClick={() => { void rpc.reloadConfig().then(refresh); }}>重新加载</button>
+        </div>
+      )}
+      {error !== null && <div className="banner bad">{error}</div>}
 
       <div className="body">
         <aside className="sidebar">
-          {rows.length === 0 && <p className="empty">没有命令。先写好 commands.yaml。</p>}
-          {rows.map((row) => {
-            const st = instances[row.id];
-            return (
-              <button
-                key={row.id}
-                className={`row ${selected === row.id ? "active" : ""}`}
-                onClick={() => { setSelected(row.id); }}
-              >
-                <span className={`dot ${stateTone(st)}`} />
-                <span className="row-name">{row.cmd.name}</span>
-                <span className="row-profile">{row.profile}</span>
-                <span className="row-state">{stateLabel(st)}</span>
-              </button>
-            );
-          })}
+          {tree.length === 0 && <p className="empty">没有命令。点右上「新建命令」或直接编辑 commands.yaml。</p>}
+          {tree.map((section) => (
+            <div key={section.id === "" ? "__loose" : section.id} className="group">
+              <div className="group-head">
+                <button className="twisty" onClick={() => { toggleGroup(section.id); }}>
+                  {collapsed.has(section.id) ? "▸" : "▾"}
+                </button>
+                <span className="group-name">{section.name}</span>
+                {section.isGroup && (
+                  <>
+                    <button className="mini" onClick={() => { void rpc.startGroup(section.id).then(refresh).catch((e: unknown) => { setError(errText(e)); }); }}>起</button>
+                    <button className="mini" onClick={() => { void rpc.stopGroup(section.id).then(refresh).catch((e: unknown) => { setError(errText(e)); }); }}>停</button>
+                  </>
+                )}
+              </div>
+              {!collapsed.has(section.id) && section.commands.map((cmd) =>
+                cmd.profiles.map((profile) => {
+                  const iid = `${cmd.id}/${profile}`;
+                  const st = instances[iid];
+                  return (
+                    <button
+                      key={iid}
+                      className={`row ${selected === iid ? "active" : ""}`}
+                      onClick={() => { setSelected(iid); setEditing(undefined); }}
+                    >
+                      <span className={`dot ${stateTone(st)}`} />
+                      <span className="row-name">{cmd.name}</span>
+                      <span className="row-profile">{profile}</span>
+                      <span className="row-state">{stateLabel(st)}</span>
+                    </button>
+                  );
+                }),
+              )}
+            </div>
+          ))}
         </aside>
 
         <main className="detail">
-          {selected === null ? (
-            <p className="empty">选左边的命令看状态和日志。</p>
+          {editing !== undefined ? (
+            <CommandForm
+              commandId={editing}
+              groups={data.groups.map((g) => g.id)}
+              configMtime={data.mtime}
+              onSaved={() => { setEditing(undefined); void refresh(); }}
+              onCancel={() => { setEditing(undefined); }}
+            />
+          ) : selected === null ? (
+            <p className="empty">选左边的命令看状态、配置、备注和日志。</p>
           ) : (
             <>
               <div className="head">
-                <h1>{selected}</h1>
+                <h1>{command?.name ?? commandId}</h1>
                 <div className="actions">
-                  <button disabled={busy === selected} onClick={() => void act("instances.start", selected)}>启动</button>
-                  <button disabled={busy === selected} onClick={() => void act("instances.restart", selected)}>重启</button>
-                  <button disabled={busy === selected} onClick={() => void act("instances.stop", selected)}>停止</button>
+                  <button disabled={busyOrIdle} onClick={() => void act("instances.start", selected)}>启动</button>
+                  <button disabled={busyOrIdle} onClick={() => void act("instances.restart", selected)}>重启</button>
+                  <button disabled={busyOrIdle} onClick={() => void act("instances.stop", selected)}>停止</button>
+                  <span className="spacer" />
+                  <button onClick={() => { setEditing(commandId); }}>编辑命令</button>
+                  <button className="danger" onClick={() => { if (commandId !== null) void removeCommand(commandId); }}>删除</button>
                 </div>
               </div>
 
-              {error !== null && <p className="error">{error}</p>}
+              <div className="tabs">
+                {(["overview", "config", "notes", "log"] as Tab[]).map((t) => (
+                  <button key={t} className={`tab ${tab === t ? "active" : ""}`} onClick={() => { setTab(t); }}>
+                    {{ overview: "概览", config: "配置", notes: "备注", log: "日志" }[t]}
+                  </button>
+                ))}
+              </div>
 
-              <dl className="facts">
-                <dt>状态</dt><dd>{stateLabel(sel)}</dd>
-                <dt>期望</dt><dd>{sel?.desiredState ?? "—"}</dd>
-                <dt>pid / pgid</dt><dd>{sel?.pid ?? "—"} / {sel?.pgid ?? "—"}</dd>
-                <dt>运行时长</dt><dd>{uptime(sel?.startedAt ?? null)}</dd>
-                <dt>重启次数</dt><dd>{sel?.restarts ?? 0}</dd>
-                <dt>退出码</dt><dd>{sel?.exitCode ?? "—"}</dd>
-                <dt>健康</dt>
-                <dd>{sel?.health === undefined || sel.health === null ? "—" : sel.health.healthy ? "正常" : `异常：${sel.health.detail ?? ""}`}</dd>
-                {sel?.lastError != null && (<><dt>最近错误</dt><dd className="err-text">{sel.lastError}</dd></>)}
-              </dl>
+              {tab === "overview" && (
+                <div className="pane">
+                  <dl className="facts">
+                    <dt>实例</dt><dd>{selected}</dd>
+                    <dt>状态</dt><dd>{stateLabel(sel)}</dd>
+                    <dt>期望</dt><dd>{sel?.desiredState ?? "—"}</dd>
+                    <dt>pid / pgid</dt><dd>{sel?.pid ?? "—"} / {sel?.pgid ?? "—"}</dd>
+                    <dt>运行时长</dt><dd>{uptime(sel?.startedAt ?? null)}</dd>
+                    <dt>重启次数</dt><dd>{sel?.restarts ?? 0}</dd>
+                    <dt>退出码</dt><dd>{sel?.exitCode ?? "—"}</dd>
+                    <dt>健康</dt>
+                    <dd>{sel?.health === undefined || sel.health === null ? "—" : sel.health.healthy ? "正常" : `异常：${sel.health.detail ?? ""}`}</dd>
+                    {sel?.lastError != null && (<><dt>最近错误</dt><dd className="err-text">{sel.lastError}</dd></>)}
+                  </dl>
+                </div>
+              )}
 
-              <pre className="log" ref={logBox}>{log === "" ? "（暂无日志）" : log}</pre>
+              {tab === "config" && (
+                <div className="pane fill">
+                  {files.length === 0 ? (
+                    <p className="empty">
+                      这条命令没有在 <code>profiles[].files</code> 里登记配置文件。
+                    </p>
+                  ) : (
+                    <>
+                      <div className="subtabs">
+                        {files.map((f) => (
+                          <button
+                            key={f}
+                            className={`subtab ${activeFile === f ? "active" : ""}`}
+                            onClick={() => { setActiveFile(f); }}
+                            title={f}
+                          >
+                            {f.split("/").pop()}
+                          </button>
+                        ))}
+                      </div>
+                      {activeFile !== null && (
+                        <FileEditor
+                          key={activeFile}
+                          path={activeFile}
+                          instanceRunning={sel?.state === "running"}
+                          onRequestRestart={() => { void act("instances.restart", selected); }}
+                        />
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
+
+              {tab === "notes" && commandId !== null && (
+                <div className="pane fill">
+                  <Notes
+                    commandId={commandId}
+                    onNavigate={(cid) => {
+                      const target = data.commands.find((c) => c.id === cid);
+                      const profile = target?.profiles[0];
+                      if (target !== undefined && profile !== undefined) setSelected(`${target.id}/${profile}`);
+                    }}
+                  />
+                </div>
+              )}
+
+              {tab === "log" && (
+                <pre className="log" ref={(el) => { if (el !== null) el.scrollTop = el.scrollHeight; }}>
+                  {log === "" ? "（暂无日志）" : log}
+                </pre>
+              )}
             </>
           )}
         </main>
       </div>
+
+      {paletteOpen && (
+        <SearchPalette
+          commands={data.commands}
+          onSelect={(iid) => { setSelected(iid); setEditing(undefined); setPaletteOpen(false); }}
+          onClose={() => { setPaletteOpen(false); }}
+        />
+      )}
     </div>
   );
-}
-
-function firstInstanceId(commands: CommandInfo[]): string | null {
-  const first = commands[0];
-  if (first === undefined) return null;
-  const profile = first.profiles[0];
-  return profile === undefined ? null : `${first.id}/${profile}`;
 }

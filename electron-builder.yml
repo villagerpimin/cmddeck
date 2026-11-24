@@ -1,0 +1,30 @@
+# 只打 GUI：supervisor / cmddeckctl 是独立进程，通过 unix socket 与界面通信，
+# 不需要跟着 .app 一起分发，也就不必为 Electron ABI 重编 node-pty。
+appId: com.local.cmddeck
+productName: CmdDeck
+
+directories:
+  output: release
+
+# 只带构建产物，源码与测试不进包
+files:
+  - out/**/*
+  - package.json
+  # node-pty 只在 supervisor 进程里用，GUI 不加载
+  - "!node_modules/node-pty/**"
+
+asar: true
+npmRebuild: false
+
+mac:
+  category: public.app-category.developer-tools
+  target:
+    - target: dmg
+      arch:
+        - arm64
+  # 本地自用：不做公证，ad-hoc 签名即可（首次打开需右键 → 打开）
+  identity: null
+  hardenedRuntime: false
+
+dmg:
+  title: CmdDeck
