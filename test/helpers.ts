@@ -281,3 +281,62 @@ export async function runSupervisor(
   });
   return { code, stdout, stderr };
 }
+
+/**
+ * 假的 RpcClient：request 记录调用并返回固定快照，subscribe 只计数。
+ * 用来测 cmddeckctl 的分支，不需要起真实 supervisor。
+ */
+export function fakeClient(): RpcClient & { calls: Array<[string, unknown]>; subscribeCount(): number } {
+  const calls: Array<[string, unknown]> = [];
+  let subscribeCalls = 0;
+  const snapshot = {
+    instances: {
+      "sleeper/default": { state: "running", pid: 1, pgid: 1, desiredState: "running" },
+    },
+  };
+  const client = {
+    calls,
+    subscribeCount: () => subscribeCalls,
+    async connect() {
+      // 已经连着
+    },
+    async request(method: string, params?: unknown) {
+      calls.push([method, params]);
+      return snapshot;
+    },
+    async subscribe(cb: (seq: number, event: any) => void, sinceSeq?: number) {
+      subscribeCalls += 1;
+      void cb;
+      void sinceSeq;
+      return { snapshot, seq: 1 };
+    },
+    gap: () => 0,
+    async close() {
+      // 无需清理
+    },
+  };
+  return client as unknown as RpcClient & {
+    calls: Array<[string, unknown]>;
+    subscribeCount(): number;
+  };
+}
+
+/**
+ * 抓取 fn 执行期间 process.stdout.write 的全部输出。
+ * runCli 只往 stdout 写，不自己 exit，所以换掉 write 就够，不需要起子进程。
+ */
+export async function capture(fn: () => Promise<unknown>): Promise<string> {
+  const original = process.stdout.write;
+  let out = "";
+  const fake = ((chunk: unknown): boolean => {
+    out += typeof chunk === "string" ? chunk : Buffer.from(chunk as Uint8Array).toString("utf8");
+    return true;
+  }) as unknown as typeof process.stdout.write;
+  process.stdout.write = fake;
+  try {
+    await fn();
+  } finally {
+    process.stdout.write = original;
+  }
+  return out;
+}

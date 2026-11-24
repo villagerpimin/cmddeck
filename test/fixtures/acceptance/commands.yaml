@@ -1,0 +1,13 @@
+version: 1
+commands:
+  - id: sleeper
+    name: sleeper
+    cmd: "sleep 300"
+    cwd: "/tmp"
+    restart: { policy: never }
+  - id: once
+    name: once
+    cmd: "echo done"
+    cwd: "/tmp"
+    kind: task
+    restart: { policy: never }
