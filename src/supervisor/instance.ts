@@ -20,6 +20,8 @@ export interface InstanceConfig {
   logger: InstanceLogger;
   env: Record<string, string>; // 已合并好的完整 env
   logPath: string;
+  // 与 def.io 同值，单独传是为了让 launch 的分支不经由 def 也能测
+  io: "pty" | "pipe";
   prior?: InstanceStateRecord; // 上一次运行留下的记录：残留进程组守卫的唯一来源
 }
 
@@ -86,7 +88,7 @@ export class Instance {
       : {
           pid: null,
           pgid: null,
-          io: cfg.def.io,
+          io: cfg.io,
           desiredState: "stopped",
           state: "stopped",
           startedAt: null,
@@ -175,7 +177,7 @@ export class Instance {
   }
 
   record(): InstanceStateRecord {
-    return { ...structuredClone(this.rec), io: this.cfg.def.io };
+    return { ...structuredClone(this.rec), io: this.cfg.io };
   }
 
   /** spawn 前置检查 + 拉起进程 + 判活；退避重启也走这里（绕过 start 的单飞） */
@@ -211,6 +213,7 @@ export class Instance {
     const proc = this.deps.launch({
       argv: built.argv,
       cwd: def.cwd,
+      io: this.cfg.io,
       env: this.cfg.env,
       logPath: this.cfg.logPath,
     });

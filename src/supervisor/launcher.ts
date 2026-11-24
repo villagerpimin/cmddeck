@@ -1,4 +1,9 @@
+import { spawn } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
+import { closeSync, fstatSync, mkdirSync, openSync, readSync, statSync, watch } from "node:fs";
+import type { FSWatcher } from "node:fs";
 import { constants } from "node:os";
+import { dirname } from "node:path";
 import * as pty from "node-pty";
 import { groupAlive, matchesIdentity } from "./identity.ts";
 
@@ -7,6 +12,8 @@ export interface LaunchSpec {
   cwd: string;
   env: Record<string, string>;
   logPath: string;
+  // 必填：pty 与 pipe 的崩溃语义完全不同（spec §8.1.1），不允许隐式默认
+  io: "pty" | "pipe";
   cols?: number;
   rows?: number;
 }
@@ -27,6 +34,8 @@ const DEFAULT_ROWS = 30;
 const POLL_MS = 50;
 // SIGKILL 之后留 2s：机器负载高时摘掉整个组不是瞬时的
 const SIGKILL_WAIT_MS = 2000;
+// pipe 模式的 tail 轮询：spec §8.1.1 的「约 100 ms 延迟」
+const TAIL_POLL_MS = 100;
 
 // signal 号码 → 名字的反查表；node-pty 的 onExit 只给号码，记录里要可读的名字
 const SIGNAL_NAMES: Record<number, string> = (() => {
@@ -41,12 +50,17 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
 }
 
+/** 起一个进程；io 决定用 PTY 还是 fd 直连（两者的 pid/pgid 都是「自己就是组长」） */
+export function launch(spec: LaunchSpec): Launched {
+  return spec.io === "pipe" ? launchPipe(spec) : launchPty(spec);
+}
+
 /**
  * 用 PTY 起一个进程。
  * 不设 detached：pty.fork 出来的子进程本身就是进程组组长（已实测 pgid === pid），
  * 所以整组信号可以直接用 -pid。
  */
-export function launch(spec: LaunchSpec): Launched {
+function launchPty(spec: LaunchSpec): Launched {
   const term = pty.spawn(spec.argv[0], spec.argv.slice(1), {
     name: "xterm-256color",
     cols: spec.cols ?? DEFAULT_COLS,
@@ -77,6 +91,175 @@ export function launch(spec: LaunchSpec): Launched {
     kill(signal) {
       term.kill(signal);
     },
+  };
+}
+
+/**
+ * pipe 模式：supervisor **不持有子进程的任何管道**（spec §8.1.1）。
+ *
+ *   openSync(logPath, "a") → spawn(..., detached: true,
+ *     stdio: ["ignore", logFd, logFd]) → closeSync(logFd) → tailFile(logPath)
+ *
+ * 这样 supervisor 崩了，子进程照常写日志、照常活着，重启后能按 pid + startTime + logFd 接管。
+ * 一旦改成 pipe: ["pipe","pipe"]，supervisor 一死子进程就收 SIGPIPE/SIGHUP 跟着死。
+ */
+function launchPipe(spec: LaunchSpec): Launched {
+  // 目录要在这里建：pipe 模式下日志只有子进程在写，supervisor 侧的 logger 不建流也不建目录
+  mkdirSync(dirname(spec.logPath), { recursive: true });
+  const logFd = openSync(spec.logPath, "a");
+  // 起始偏移取 spawn 之前的文件长度：接管/重启时只跟随新写入，不重放历史
+  let baseline = 0;
+  try {
+    baseline = fstatSync(logFd).size;
+  } catch {
+    baseline = 0;
+  }
+  let child: ChildProcess;
+  try {
+    child = spawn(spec.argv[0], spec.argv.slice(1), {
+      cwd: spec.cwd,
+      env: spec.env,
+      detached: true, // 自成会话 + 进程组，pgid === pid
+      stdio: ["ignore", logFd, logFd],
+    });
+  } finally {
+    // 父进程这一侧的副本必须关掉：留着它等于 supervisor 仍握着该文件的 fd
+    closeSync(logFd);
+  }
+  const pid = child.pid;
+  if (pid === undefined) {
+    throw new Error(`pipe 模式启动失败（拿不到 pid）：${spec.argv.join(" ")}`);
+  }
+
+  const dataListeners: Array<(chunk: string) => void> = [];
+  const exitListeners: Array<(e: { code: number | null; signal: string | null }) => void> = [];
+  let exited = false;
+  // tail 在 spawn 之后才起，回调可能先于订阅者到达，所以先把 chunk 收进 listeners 为空时的丢弃逻辑；
+  // Instance 在 launch 返回后同步注册 onData，实际不会丢
+  const stopTail = tailFile(
+    spec.logPath,
+    (chunk) => {
+      for (const cb of dataListeners) {
+        try {
+          cb(chunk);
+        } catch {
+          // 订阅方异常不能打断 tail
+        }
+      }
+    },
+    baseline,
+  );
+  /** 退出只处理一次：error 与 exit 都可能触发 */
+  const finish = (code: number | null, signal: string | null): void => {
+    if (exited) return;
+    exited = true;
+    stopTail(); // stop 内部会做最后一次增量读，把尾部字节先吐出来
+    for (const cb of exitListeners) {
+      try {
+        cb({ code, signal });
+      } catch {
+        // 同上
+      }
+    }
+  };
+  child.on("exit", (code, signal) => finish(code, signal));
+  child.on("error", (err: Error) => {
+    console.warn(`[launcher] pipe 子进程出错（pid ${pid}）：${err.message}`);
+    finish(null, null);
+  });
+
+  return {
+    pid,
+    pgid: pid,
+    onData(cb) {
+      dataListeners.push(cb);
+    },
+    onExit(cb) {
+      if (exited) {
+        cb({ code: null, signal: null });
+        return;
+      }
+      exitListeners.push(cb);
+    },
+    write() {
+      // pipe 模式没有 TTY，交互输入无效（spec §8.1.1）
+    },
+    resize() {
+      // 同上
+    },
+    kill(signal) {
+      killGroup(pid, signal);
+    },
+  };
+}
+
+/**
+ * 跟随一个文件的增量写入：fs.watch 立即唤醒 + 每 pollMs 兜底轮询。
+ * - 只跟随 startOffset 之后的新字节（不重放历史）；
+ * - 文件变短（copytruncate 轮转）时把偏移归零，从头继续；
+ * - 返回的 stop 函数会先做最后一次读，再停掉 watch/定时器。
+ */
+export function tailFile(
+  path: string,
+  onChunk: (s: string) => void,
+  startOffset = 0,
+  pollMs = TAIL_POLL_MS,
+): () => void {
+  let offset = startOffset;
+  let stopped = false;
+
+  /** 把 offset 之后的新字节一次性读出来交给 onChunk */
+  const drain = (): void => {
+    if (stopped) return;
+    let size: number;
+    try {
+      size = statSync(path).size;
+    } catch {
+      return; // 文件还没建出来：下次再试
+    }
+    if (size < offset) offset = 0; // 被 truncate：从头读
+    if (size === offset) return;
+    let fd: number;
+    try {
+      fd = openSync(path, "r");
+    } catch {
+      return;
+    }
+    const buf = Buffer.alloc(size - offset);
+    let read = 0;
+    try {
+      read = readSync(fd, buf, 0, buf.length, offset);
+    } catch {
+      read = 0;
+    } finally {
+      closeSync(fd);
+    }
+    if (read <= 0) return;
+    offset += read;
+    try {
+      onChunk(buf.toString("utf8", 0, read));
+    } catch {
+      // 订阅方异常不能打断 tail
+    }
+  };
+
+  let watcher: FSWatcher | null = null;
+  try {
+    // persistent: false：tail 的存在不该让进程无法退出
+    watcher = watch(path, { persistent: false }, () => drain());
+  } catch {
+    // 文件不存在或平台不支持：靠轮询兜底
+    watcher = null;
+  }
+  const timer = setInterval(drain, pollMs);
+  timer.unref();
+  drain();
+
+  return () => {
+    drain(); // 收尾：退出前把最后一段落盘字节吐出来
+    stopped = true;
+    clearInterval(timer);
+    watcher?.close();
   };
 }
 

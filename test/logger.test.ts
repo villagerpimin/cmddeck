@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { chmodSync, existsSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { InstanceLogger } from "../src/supervisor/logger.ts";
 import { mkTmpDir, waitFor } from "./helpers.ts";
@@ -70,4 +70,32 @@ test("环形缓冲只保留最近 ringLines 行", async () => {
   lg.append("1\n2\n3\n4\n");
   assert.equal(lg.snapshot(), "2\n3\n4\n");
   await lg.close();
+});
+
+test("tailer 模式只读，不写文件", async () => {
+  const p = join(await mkTmpDir(), "x.log");
+  await writeFile(p, "one\n");
+  const lg = new InstanceLogger({ filePath: p, mode: "tailer" });
+  assert.equal(lg.append("ignored\n"), null);
+  assert.equal(await readFile(p, "utf8"), "one\n");
+  assert.equal(lg.offset(), 4);
+});
+test("tailer 模式 offset 跟随文件增长", async () => {
+  const p = join(await mkTmpDir(), "x.log");
+  await writeFile(p, "abc");
+  const lg = new InstanceLogger({ filePath: p, mode: "tailer" });
+  assert.equal(lg.offset(), 3);
+  await writeFile(p, "abcdef");
+  assert.equal(lg.offset(), 6);
+});
+test("tailer 模式文件不存在时 offset 为 0", async () => {
+  const lg = new InstanceLogger({ filePath: join(await mkTmpDir(), "nope.log"), mode: "tailer" });
+  assert.equal(lg.offset(), 0);
+});
+test("tailer 模式不轮转", async () => {
+  const p = join(await mkTmpDir(), "x.log");
+  await writeFile(p, "x".repeat(100));
+  const lg = new InstanceLogger({ filePath: p, mode: "tailer", maxBytes: 10 });
+  assert.equal(await lg.rotateIfNeeded(), false);
+  assert.equal(existsSync(p + ".1"), false);
 });

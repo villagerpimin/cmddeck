@@ -137,13 +137,7 @@ export async function main(): Promise<void> {
     priorById.set(id, next);
   }
 
-  // 4. 组装命令 × profile。pipe 模式先拒，不留半成品
-  for (const def of config.commands) {
-    if (def.io === "pipe") {
-      console.error(`M1a 未实现 pipe 模式，拒绝启动（命令 ${def.id} 的 io 为 pipe）`);
-      process.exit(1);
-    }
-  }
+  // 4. 组装命令 × profile
 
   const instances = new Map<InstanceId, Instance>();
   const loggers = new Map<InstanceId, InstanceLogger>();
@@ -154,7 +148,8 @@ export async function main(): Promise<void> {
     for (const profile of def.profiles) {
       const id = `${def.id}/${profile.id}` as InstanceId;
       const logPath = instanceLogPath(logRoot, id);
-      const logger = new InstanceLogger({ filePath: logPath });
+      // pipe 模式下日志的唯一写者是子进程（fd 直连），logger 只读，所以用 tailer
+      const logger = new InstanceLogger({ filePath: logPath, mode: def.io === "pipe" ? "tailer" : "writer" });
       loggers.set(id, logger);
       // 第三个实参必须是 process.env，否则 {env:NAME} 永远解析成空串
       const built = buildArgv(def, profile, process.env);
@@ -166,6 +161,7 @@ export async function main(): Promise<void> {
           logger,
           env: built.env,
           logPath,
+          io: def.io,
           // 传改写后的记录：state/lastError 已修正，pid/pgid 在残留分支被保留
           prior: priorById.get(id),
         },

@@ -41,11 +41,20 @@ test("commands.yaml 不存在：exit 1，stderr 含 ENOENT 与路径", async () 
   assert.match(r.stderr, /ENOENT/);
   assert.match(r.stderr, /commands\.yaml/);
 });
-test("io: pipe 被明确拒绝，不静默降级", async () => {
-  const home = await mkTmpHome({ commands: [{ id: "p", name: "p", cmd: "sleep 5", cwd: "/tmp", io: "pipe" }] });
-  const r = await runSupervisor(home);
-  assert.equal(r.code, 1);
-  assert.match(r.stderr, /pipe/);
+test("io: pipe 命令能启动，输出由子进程直连写入日志文件", async () => {
+  const logHome = await mkTmpDir();
+  const home = await mkTmpHome({ commands: [{ id: "p", name: "p",
+    cmd: "for i in 1 2 3; do echo pipe$i; sleep 0.1; done; sleep 5", cwd: "/tmp", io: "pipe" }] });
+  const { cli, stop } = await startSupervisor(home, { CMDECK_LOG_HOME: logHome });
+  try {
+    await cli.request("instances.start", { instanceId: "p/default" });
+    const log = join(logHome, "p/default.log");
+    await waitFor(async () => existsSync(log) && (await readFile(log, "utf8")).includes("pipe3"), 5000);
+    assert.equal((await cli.request<any>("instances.status", { instanceId: "p/default" })).state, "running");
+    const tail = await cli.request<any>("logs.tail", { instanceId: "p/default" });
+    assert.match(Buffer.from(tail.data, "base64").toString(), /pipe1/);
+    await cli.request("instances.stop", { instanceId: "p/default", force: true });
+  } finally { await stop(); }
 });
 test("两个 supervisor 并发启动：输家 exit 0，只有一个进程组", async () => {
   const home = await mkTmpHome({ commands: [{ id: "a", name: "a", cmd: "sleep 30", cwd: "/tmp" }] });

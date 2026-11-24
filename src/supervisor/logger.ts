@@ -4,6 +4,8 @@ import type { WriteStream } from "node:fs";
 
 export interface LoggerOptions {
   filePath: string;
+  // writer：PTY 模式，supervisor 独占写；tailer：pipe 模式，唯一写者是子进程，这里只读
+  mode?: "writer" | "tailer";
   maxBytes?: number;
   maxFiles?: number;
   ringLines?: number;
@@ -25,12 +27,13 @@ export function stripAnsi(s: string): string {
 }
 
 /**
- * 实例日志 writer（M1a 只有 writer：PTY 独占写）。
- * - 落盘剥离 ANSI，内存环形缓冲保留原始字节；
- * - 轮转用 copytruncate，绝不 rename 活文件；
- * - 目录/磁盘不可写时降级为内存缓冲，绝不把异常抛进 supervisor。
+ * 实例日志。
+ * - `writer`（PTY）：supervisor 独占写；落盘剥离 ANSI，内存环形缓冲保留原始字节；轮转用 copytruncate，绝不 rename 活文件；
+ *   目录/磁盘不可写时降级为内存缓冲，绝不把异常抛进 supervisor。
+ * - `tailer`（pipe）：唯一写者是子进程（fd 直连），这里只读：不建写流、不轮转，offset 现读文件长度。
  */
 export class InstanceLogger {
+  private readonly mode: "writer" | "tailer";
   private readonly filePath: string;
   private readonly maxBytes: number;
   private readonly maxFiles: number;
@@ -51,9 +54,16 @@ export class InstanceLogger {
 
   constructor(opts: LoggerOptions) {
     this.filePath = opts.filePath;
+    this.mode = opts.mode ?? "writer";
     this.maxBytes = opts.maxBytes ?? DEFAULT_MAX_BYTES;
     this.maxFiles = opts.maxFiles ?? DEFAULT_MAX_FILES;
     this.ringLines = opts.ringLines ?? DEFAULT_RING_LINES;
+
+    // tailer 模式绝不建写流：pipe 模式下日志的唯一写者是子进程（spec §8.1.1）
+    if (this.mode === "tailer") {
+      this.stream = null;
+      return;
+    }
 
     try {
       mkdirSync(dirname(this.filePath), { recursive: true });
@@ -73,9 +83,13 @@ export class InstanceLogger {
     }
   }
 
-  /** 写一段输出；返回写后累计偏移与本次（剥 ANSI 后）字节数 */
-  append(chunk: string): { offset: number; bytes: number } {
+  /**
+   * 写一段输出；writer 模式返回写后累计偏移与本次（剥 ANSI 后）字节数。
+   * tailer 模式返回 null：pipe 模式下日志的唯一写者是子进程，这里只把 chunk 收进环形缓冲。
+   */
+  append(chunk: string): { offset: number; bytes: number } | null {
     this.pushRing(chunk);
+    if (this.mode === "tailer") return null;
     const text = stripAnsi(chunk);
     const bytes = Buffer.byteLength(text);
 
@@ -103,8 +117,15 @@ export class InstanceLogger {
     return this.ring.join("");
   }
 
-  /** 当前文件已写字节数 */
+  /** 当前文件已有字节数；tailer 模式现读文件（写者不是自己，缓存的计数必然漂移） */
   offset(): number {
+    if (this.mode === "tailer") {
+      try {
+        return statSync(this.filePath).size;
+      } catch {
+        return 0;
+      }
+    }
     return this.written;
   }
 
@@ -116,8 +137,9 @@ export class InstanceLogger {
     });
   }
 
-  /** 超过 maxBytes 时做一次 copytruncate；返回是否真的轮转 */
+  /** 超过 maxBytes 时做一次 copytruncate；返回是否真的轮转（tailer 模式永不轮转） */
   async rotateIfNeeded(): Promise<boolean> {
+    if (this.mode === "tailer") return false;
     if (this.maxBytes <= 0 || this.written <= this.maxBytes) return false;
     this.rotating = true;
     try {

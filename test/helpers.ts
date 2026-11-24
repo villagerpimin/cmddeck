@@ -81,10 +81,10 @@ export function spec(cmd: string, over: Partial<LaunchSpec> = {}): LaunchSpec {
     cwd: process.cwd(),
     env: stringEnv(process.env),
     logPath: join(tmpdir(), `cmddeck-spec-${randomUUID()}.log`),
+    io: "pty",
     ...over,
   };
 }
-
 /** 订阅输出与退出，返回累积的输出；exit 后留一点时间把尾巴数据收完 */
 export function collect(p: Launched): Promise<string> {
   let out = "";
@@ -155,6 +155,7 @@ export function mk(
     logger,
     env,
     logPath,
+    io: d.io,
     prior: recOver ? rec(recOver) : undefined,
   };
   return new Instance(cfg, deps);
