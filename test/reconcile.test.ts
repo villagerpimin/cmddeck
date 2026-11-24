@@ -72,6 +72,7 @@ function fakeInstance(
     stopGroup,
     matchesIdentity: () => true,
     processIdentity: () => null,
+    checkHealth: async () => ({ healthy: true }),
     groupAlive: () => false,
     now: Date.now,
     ...depsOver,

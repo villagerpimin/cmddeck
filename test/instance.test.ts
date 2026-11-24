@@ -211,3 +211,50 @@ test("processIdentity 可注入（拿到的是注入值）", async () => {
   assert.equal(inst.record().procStartTime, "INJECTED");
   await inst.stop();
 });
+
+test("健康检查连续失败进入 unhealthy，恢复后回 running", async () => {
+  let healthy = false;
+  const inst = mk(
+    { cmd: "sleep 30", health: { type: "process", intervalMs: 20, timeoutMs: 50, failures: 2 } as any },
+    { checkHealth: async () => (healthy ? { healthy: true } : { healthy: false, detail: "进程没了" }) },
+  );
+  await inst.start();
+  await waitFor(() => inst.state().state === "unhealthy", 5000, "连续失败要进 unhealthy");
+  assert.match(inst.record().lastError ?? "", /进程没了/);
+  healthy = true;
+  await waitFor(() => inst.state().state === "running", 5000, "恢复后要回 running");
+  await inst.stop();
+});
+
+test("unhealthy 只标注，不触发重启（restarts 不增长）", async () => {
+  const inst = mk(
+    {
+      cmd: "sleep 30",
+      restart: { policy: "always", maxRestarts: 5, backoff: { initialMs: 10, maxMs: 20 }, resetAfterMs: 60_000 } as any,
+      health: { type: "process", intervalMs: 10, timeoutMs: 50, failures: 1 } as any,
+    },
+    { checkHealth: async () => ({ healthy: false, detail: "端口不通" }) },
+  );
+  await inst.start();
+  await waitFor(() => inst.state().state === "unhealthy", 5000);
+  const pgid = inst.record().pgid;
+  await sleep(300);
+  assert.equal(inst.restarts(), 0);            // 一次都不许重启
+  assert.equal(inst.state().state, "unhealthy");
+  assert.equal(inst.record().pgid, pgid);      // 进程没换
+  await inst.stop();
+});
+
+test("stop 之后健康检查定时器停止（不再调用 checkHealth）", async () => {
+  let calls = 0;
+  const inst = mk(
+    { cmd: "sleep 30", health: { type: "process", intervalMs: 10, timeoutMs: 50, failures: 1 } as any },
+    { checkHealth: async () => { calls += 1; return { healthy: true }; } },
+  );
+  await inst.start();
+  await waitFor(() => calls > 0, 5000, "定时器要真的跑起来");
+  await inst.stop();
+  const after = calls;
+  await sleep(200);                            // 越过好几个检查周期
+  assert.equal(calls, after);
+});

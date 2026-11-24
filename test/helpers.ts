@@ -9,6 +9,7 @@ import { parseConfig } from "../src/shared/schema.ts";
 import { buildArgv } from "../src/shared/template.ts";
 import type { CommandDef, InstanceId, InstanceStateRecord, ProfileDef } from "../src/shared/types.ts";
 import { groupAlive, matchesIdentity, processIdentity } from "../src/supervisor/identity.ts";
+import { checkHealth } from "../src/supervisor/health.ts";
 import { Instance } from "../src/supervisor/instance.ts";
 import type { InstanceConfig, InstanceDeps } from "../src/supervisor/instance.ts";
 import { launch, stopGroup } from "../src/supervisor/launcher.ts";
@@ -147,7 +148,7 @@ export function mk(
   const env = buildArgv(d, prof, {}).env;
   const logPath = join(tmpdir(), `cmddeck-mk-${randomUUID()}.log`);
   const logger = new InstanceLogger({ filePath: logPath });
-  const deps: InstanceDeps = { launch, stopGroup, matchesIdentity, processIdentity, groupAlive, now: Date.now, ...depsOver };
+  const deps: InstanceDeps = { launch, stopGroup, matchesIdentity, processIdentity, checkHealth, groupAlive, now: Date.now, ...depsOver };
   const cfg: InstanceConfig = {
     id: `${d.id}/${prof.id}` as InstanceId,
     def: d,

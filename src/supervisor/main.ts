@@ -6,6 +6,8 @@ import { buildArgv } from "../shared/template.ts";
 import type { Config, InstanceId, InstanceState } from "../shared/types.ts";
 import { groupAlive, matchesIdentity, processIdentity } from "./identity.ts";
 import { Instance } from "./instance.ts";
+import { checkHealth } from "./health.ts";
+import type { HealthResult } from "./health.ts";
 import { RpcServer } from "./ipc.ts";
 import type { RpcHandlers } from "./ipc.ts";
 import { killGroup, launch, stopGroup } from "./launcher.ts";
@@ -25,6 +27,8 @@ export interface InstanceStatus {
   startedAt: string | null;
   restarts: number;
   lastError: string | null;
+  // 最近一次健康检查结果；还没查过是 null
+  health: HealthResult | null;
 }
 
 /** logs.tail 默认回看的字节数 */
@@ -58,6 +62,7 @@ export function buildStatus(inst: Instance): InstanceStatus {
     startedAt: record.startedAt,
     restarts: record.restarts,
     lastError: record.lastError,
+    health: inst.lastHealth(),
   };
 }
 
@@ -130,6 +135,7 @@ export async function main(): Promise<void> {
           stopGroup,
           matchesIdentity,
           processIdentity,
+          checkHealth,
           groupAlive,
           now: Date.now,
         },
@@ -144,6 +150,16 @@ export async function main(): Promise<void> {
           .set(id, inst.record())
           .catch((e: unknown) => console.warn("状态落盘失败（降级，不中断进程管理）:", e));
         server.broadcast({ type: "state", instanceId: id, ...buildStatus(inst) });
+      });
+      // 健康检查结果单独广播一条事件；status 里同时带最后一次结果
+      inst.onHealth((r) => {
+        server.broadcast({
+          type: "health",
+          instanceId: id,
+          healthy: r.healthy,
+          detail: r.healthy ? null : r.detail,
+          at: new Date(Date.now()).toISOString(),
+        });
       });
       inst.onData((chunk: string) => {
         // Instance 转发前已 logger.append 过，所以 offset() 就是这条 chunk 的末尾偏移

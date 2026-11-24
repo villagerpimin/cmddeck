@@ -1,5 +1,7 @@
 import { buildArgv } from "../shared/template.ts";
 import type { CommandDef, InstanceId, InstanceState, InstanceStateRecord, ProfileDef } from "../shared/types.ts";
+import { checkHealth, resolveHealthTarget } from "./health.ts";
+import type { HealthResult } from "./health.ts";
 import { groupAlive, matchesIdentity, processIdentity } from "./identity.ts";
 import { launch, stopGroup } from "./launcher.ts";
 import type { InstanceLogger } from "./logger.ts";
@@ -31,6 +33,8 @@ export interface InstanceDeps {
   matchesIdentity: typeof matchesIdentity;
   // 判活注入点：ps 抛错 / 读不到身份这两个分支要靠它才测得了
   processIdentity: typeof processIdentity;
+  // 健康检查注入点：没有它，unhealthy / 恢复 / 定时器三条路径都测不了
+  checkHealth: typeof checkHealth;
   groupAlive: (pgid: number) => boolean;
   now: () => number;
 }
@@ -84,6 +88,13 @@ export class Instance {
   private startedAtMs: number | null = null;
   // 接管后的 1 s 存活探测定时器：stop/killForShutdown 必须清掉
   private probeTimer: NodeJS.Timeout | null = null;
+  // 周期健康检查：与 restartTimer / probeTimer 同理，stop 必须无条件清掉
+  private healthTimer: NodeJS.Timeout | null = null;
+  private healthActive = false;
+  private healthBusy = false;
+  private healthFailures = 0;
+  private healthLast: HealthResult | null = null;
+  private healthListeners: Array<(r: HealthResult) => void> = [];
 
   constructor(cfg: InstanceConfig, deps: InstanceDeps) {
     this.cfg = cfg;
@@ -138,6 +149,7 @@ export class Instance {
   async killForShutdown(): Promise<void> {
     // 定时器必须排在空守卫之前：接管中/退避中的实例没有 owned，早退就会漏掉定时器
     this.clearProbe();
+    this.stopHealth();
     // 继承/接管的进程组不归本 supervisor 管：整段 no-op，只把状态标成 stopped
     if (!this.owned) {
       this.rec.state = "stopped";
@@ -156,6 +168,7 @@ export class Instance {
   /** 只清 pid/pgid/procStartTime 追踪，绝不碰进程 */
   clearResidual(): void {
     this.clearProbe();
+    this.stopHealth();
     this.rec.pid = null;
     this.rec.pgid = null;
     this.rec.procStartTime = null;
@@ -170,6 +183,7 @@ export class Instance {
    */
   adopt(rec: InstanceStateRecord): void {
     this.clearProbe();
+    this.stopHealth();
     this.rec = structuredClone(rec);
     this.owned = false;
     this.startedAtMs = null;
@@ -195,6 +209,15 @@ export class Instance {
 
   restarts(): number {
     return this.rec.restarts;
+  }
+
+  /** 最近一次健康检查结果（还没查过就是 null），供 instances.status / UI 展示 */
+  lastHealth(): HealthResult | null {
+    return this.healthLast;
+  }
+
+  onHealth(cb: (r: HealthResult) => void): void {
+    this.healthListeners.push(cb);
   }
 
   onState(cb: StateListener): void {
@@ -293,6 +316,8 @@ export class Instance {
     }
     this.rec.state = "running";
     this.notify();
+    // 进入 running 才开健康检查（spec §8.2）；none 类型不开定时器，判活只靠上面的 1.5 s 窗口
+    this.startHealth();
     return this.state();
   }
 
@@ -301,6 +326,9 @@ export class Instance {
     // 旧 run 的迟到事件直接忽略，也不能动 owned
     if (runIdAtLaunch !== this.runId) return;
     this.owned = false;
+    // 进程都没了，健康检查再跑只会把 crashed 覆盖成 unhealthy
+    this.stopHealth();
+    this.clearProbe();
     // 无条件写：成功退出的 task 也要有 exitCode，否则 instances.status 读不到 code
     this.rec.lastExit = { code: e.code, signal: e.signal, at: new Date(this.deps.now()).toISOString() };
     this.notify();
@@ -364,6 +392,7 @@ export class Instance {
       // 必须排在空守卫之前：backoff 中的实例 pid 是 null，定时器到点会把它重新拉起来
       this.cancelRestart();
       this.clearProbe();
+      this.stopHealth();
       if (this.rec.pid === null || this.rec.pgid === null) {
         this.rec.state = "stopped";
         this.notify();
@@ -447,6 +476,90 @@ export class Instance {
       this.probeTimer.unref?.();
     };
     tick();
+  }
+
+  /**
+   * 开周期健康检查（spec §8.2 / §8.4）。
+   * none 类型不开定时器：判活只靠 spawn 里的 1.5 s 存活窗口。
+   */
+  private startHealth(): void {
+    this.stopHealth();
+    const health = this.cfg.def.health;
+    if (health.type === "none") return;
+    this.healthFailures = 0;
+    this.healthActive = true;
+    this.healthTimer = setInterval(() => {
+      void this.runHealthCheck();
+    }, Math.max(1, health.intervalMs));
+    this.healthTimer.unref?.();
+  }
+
+  /** 停掉健康检查（幂等）：stop / killForShutdown / 退出 / 接管 都要调用 */
+  private stopHealth(): void {
+    this.healthActive = false;
+    this.healthBusy = false;
+    if (this.healthTimer !== null) {
+      clearInterval(this.healthTimer);
+      this.healthTimer = null;
+    }
+  }
+
+  /** 跑一次探活；同一时刻只允许一次在途，避免慢探测堆叠 */
+  private async runHealthCheck(): Promise<void> {
+    if (!this.healthActive || this.healthBusy) return;
+    const health = this.cfg.def.health;
+    this.healthBusy = true;
+    try {
+      let target = health.target;
+      if (target !== null) {
+        try {
+          target = resolveHealthTarget(target, this.cfg.profile.vars);
+        } catch (err) {
+          // 占位符解析失败直接判不健康（spec §8.4），不要拿错误的目标去探
+          this.applyHealth({ healthy: false, detail: `target 解析失败：${errorMessage(err)}` });
+          return;
+        }
+      }
+      const result = await this.deps.checkHealth({ ...health, target }, this.rec.pid ?? undefined);
+      this.applyHealth(result);
+    } catch (err) {
+      this.applyHealth({ healthy: false, detail: errorMessage(err) });
+    } finally {
+      this.healthBusy = false;
+    }
+  }
+
+  /**
+   * 落一次探活结果。
+   * 连续失败达 failures 次才进 unhealthy，**只标注不重启**（spec §8.2）；
+   * 任一次成功就回 running。restarts 在这里永远不动。
+   */
+  private applyHealth(result: HealthResult): void {
+    if (!this.healthActive) return;
+    this.healthLast = result;
+    if (result.healthy) {
+      this.healthFailures = 0;
+      if (this.rec.state === "unhealthy") {
+        this.rec.state = "running";
+        this.rec.lastError = null;
+        this.notify();
+      }
+    } else {
+      this.healthFailures += 1;
+      const threshold = Math.max(1, this.cfg.def.health.failures);
+      if (this.healthFailures >= threshold && this.rec.state !== "unhealthy") {
+        this.rec.lastError = `健康检查失败：${result.detail}`;
+        if (this.rec.state === "running") this.rec.state = "unhealthy";
+        this.notify();
+      }
+    }
+    for (const cb of this.healthListeners) {
+      try {
+        cb(result);
+      } catch {
+        // 监听器异常不能打断状态机
+      }
+    }
   }
 
   /** 读进程启动时间；读不到就 null（调用方据此退化成「只清追踪」） */
