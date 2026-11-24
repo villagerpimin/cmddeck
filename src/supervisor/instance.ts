@@ -1,0 +1,409 @@
+import { buildArgv } from "../shared/template.ts";
+import type { CommandDef, InstanceId, InstanceState, InstanceStateRecord, ProfileDef } from "../shared/types.ts";
+import { groupAlive, matchesIdentity, processIdentity } from "./identity.ts";
+import { launch, stopGroup } from "./launcher.ts";
+import type { InstanceLogger } from "./logger.ts";
+
+export interface StateSnapshot {
+  state: InstanceState;
+  desiredState: "running" | "stopped";
+  pid: number | null;
+  exitCode: number | null;
+}
+
+export type StateListener = (s: StateSnapshot) => void;
+
+export interface InstanceConfig {
+  id: InstanceId;
+  def: CommandDef;
+  profile: ProfileDef;
+  logger: InstanceLogger;
+  env: Record<string, string>; // 已合并好的完整 env
+  logPath: string;
+  prior?: InstanceStateRecord; // 上一次运行留下的记录：残留进程组守卫的唯一来源
+}
+
+export interface InstanceDeps {
+  launch: typeof launch;
+  stopGroup: typeof stopGroup;
+  matchesIdentity: typeof matchesIdentity;
+  groupAlive: (pgid: number) => boolean;
+  now: () => number;
+}
+
+// spec §8.2：daemon 的判活 = 存活 1.5 秒
+const START_ALIVE_MS = 1500;
+// spec §8.1：SIGTERM 后等 5 秒再 SIGKILL
+const STOP_GRACE_MS = 5000;
+
+/** 指数退避：initialMs * 2^attempt，封顶 maxMs */
+export function nextBackoff(attempt: number, initialMs: number, maxMs: number): number {
+  return Math.min(initialMs * 2 ** attempt, maxMs);
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * 单个实例的状态机。
+ *
+ * 三条不变量在最前面写死：
+ * 1. `stop()`（用户意图）与 `killForShutdown()`（停机）是两个方法——后者绝不改 desiredState，
+ *    否则 supervisor 重启后一条命令都不会恢复；
+ * 2. 不是自己 spawn 的进程组一个信号都不发（`owned === false` 只清追踪）；
+ * 3. 退避定时器必须在空守卫之前取消，否则 backoff 中的实例被定时器重新拉起。
+ */
+export class Instance {
+  private readonly cfg: InstanceConfig;
+  private readonly deps: InstanceDeps;
+  private rec: InstanceStateRecord;
+
+  // 停止窗口：防止 stop 的轮询期间插进来的 start 起第二个进程组
+  private stopping = false;
+  // 单飞：并发 start 只 spawn 一次
+  private starting: Promise<StateSnapshot> | null = null;
+  // 每次 spawn 自增；onExit 靠它丢弃旧 run 的迟到事件
+  private runId = 0;
+  private listeners: StateListener[] = [];
+  private dataListeners: Array<(chunk: string) => void> = [];
+  // 只认本次 launch 出来的进程组；从 prior 继承来的记录一律 false
+  private owned = false;
+  private restartTimer: NodeJS.Timeout | null = null;
+  private startedAtMs: number | null = null;
+
+  constructor(cfg: InstanceConfig, deps: InstanceDeps) {
+    this.cfg = cfg;
+    this.deps = deps;
+    this.rec = cfg.prior
+      ? structuredClone(cfg.prior)
+      : {
+          pid: null,
+          pgid: null,
+          io: cfg.def.io,
+          desiredState: "stopped",
+          state: "stopped",
+          startedAt: null,
+          procStartTime: null,
+          command: null,
+          logPath: cfg.logPath,
+          restarts: 0,
+          lastExit: null,
+          lastError: null,
+        };
+  }
+
+  /**
+   * 启动实例（单飞）。
+   * 首行三条守卫的顺序不能动：停止互斥 → 已运行幂等 → 单飞。
+   */
+  async start(): Promise<StateSnapshot> {
+    if (this.stopping) {
+      throw new Error(`实例 ${this.cfg.id} 正在停止中，拒绝并发启动`);
+    }
+    if (this.owned && this.rec.state === "running") {
+      return this.state();
+    }
+    if (this.starting !== null) {
+      return this.starting;
+    }
+    const pending = this.spawn();
+    this.starting = pending;
+    try {
+      return await pending;
+    } finally {
+      this.starting = null;
+    }
+  }
+
+  /** 用户显式停止：成功停下后把 desiredState 写成 stopped */
+  async stop(force = false): Promise<void> {
+    await this.halt(force, true);
+  }
+
+  /** 停机：停进程但保留 desiredState，供下次启动恢复 */
+  async killForShutdown(): Promise<void> {
+    // 继承来的残留进程组不归本 supervisor 管：整段 no-op，只把状态标成 stopped
+    if (!this.owned) {
+      this.rec.state = "stopped";
+      this.notify();
+      return;
+    }
+    await this.halt(false, false);
+  }
+
+  /** 重启 = 真正停掉（含取消退避、等进程组消失）再启动 */
+  async restart(): Promise<void> {
+    await this.stop();
+    await this.start();
+  }
+
+  /** 只清 pid/pgid/procStartTime 追踪，绝不碰进程 */
+  clearResidual(): void {
+    this.rec.pid = null;
+    this.rec.pgid = null;
+    this.rec.procStartTime = null;
+    this.rec.state = "stopped";
+    this.notify();
+  }
+
+  state(): StateSnapshot {
+    return {
+      state: this.rec.state,
+      desiredState: this.rec.desiredState,
+      pid: this.rec.pid,
+      exitCode: this.rec.lastExit?.code ?? null,
+    };
+  }
+
+  restarts(): number {
+    return this.rec.restarts;
+  }
+
+  onState(cb: StateListener): void {
+    this.listeners.push(cb);
+  }
+
+  onData(cb: (chunk: string) => void): void {
+    this.dataListeners.push(cb);
+  }
+
+  record(): InstanceStateRecord {
+    return { ...structuredClone(this.rec), io: this.cfg.def.io };
+  }
+
+  /** spawn 前置检查 + 拉起进程 + 判活；退避重启也走这里（绕过 start 的单飞） */
+  private async spawn(): Promise<StateSnapshot> {
+    const def = this.cfg.def;
+
+    // 残留守卫：只要求「组还活着」，不要求组长身份匹配——命令带 & / nohup / setsid 时组长早退了
+    const priorPgid = this.rec.pgid;
+    if (priorPgid !== null && Number.isInteger(priorPgid) && priorPgid > 1 && this.deps.groupAlive(priorPgid)) {
+      const unconfirmed =
+        this.rec.pid === null ||
+        this.rec.procStartTime === null ||
+        !this.deps.matchesIdentity(this.rec.pid, { startTime: this.rec.procStartTime });
+      throw new Error(
+        `实例 ${this.cfg.id} 已有残留进程组 pgid=${priorPgid}，M1a 不接管${unconfirmed ? "（无法确认该进程组的归属）" : ""}。` +
+          `请先 \`ps -o pid,ppid,command -g ${priorPgid}\` 确认它是什么；` +
+          `若确认与你无关（pgid 被复用），编辑 state.json 删掉该实例记录的 pgid 字段后重试`,
+      );
+    }
+
+    // 复位停机标志：不复位的话，用户 stop 一次之后该实例的任何崩溃都会被吞成 stopped
+    this.stopping = false;
+    this.runId += 1;
+    const runIdAtLaunch = this.runId;
+
+    const built = buildArgv(def, this.cfg.profile, this.cfg.env);
+    this.rec.state = "starting";
+    this.rec.desiredState = "running";
+    this.rec.logPath = this.cfg.logPath;
+    this.rec.lastError = null;
+    this.notify();
+
+    const proc = this.deps.launch({
+      argv: built.argv,
+      cwd: def.cwd,
+      env: this.cfg.env,
+      logPath: this.cfg.logPath,
+    });
+    this.owned = true;
+
+    this.startedAtMs = this.deps.now();
+    this.rec.pid = proc.pid;
+    this.rec.pgid = proc.pgid;
+    this.rec.startedAt = new Date(this.startedAtMs).toISOString();
+    this.rec.command = built.commandLine;
+    // 身份是停止前唯一的判据；拿不到就留 null（stop 会退化成「只清追踪」）
+    this.rec.procStartTime = this.readStartTime(proc.pid);
+    this.notify();
+
+    // 分隔头：每次 start 追加时间 / pid / profile / 解析后的命令（spec §9）
+    this.cfg.logger.append(
+      `\n===== ${this.rec.startedAt} pid=${proc.pid} profile=${this.cfg.profile.id} =====\n$ ${built.argv[built.argv.length - 1]}\n`,
+    );
+
+    proc.onData((chunk) => {
+      this.cfg.logger.append(chunk);
+      for (const cb of this.dataListeners) {
+        try {
+          cb(chunk);
+        } catch {
+          // 订阅方的异常不能打断日志与状态机
+        }
+      }
+    });
+    proc.onExit((e) => {
+      this.handleExit(e, runIdAtLaunch);
+    });
+
+    // task 不等判活：终态由 onExit 改写
+    if (def.kind === "task") return this.state();
+
+    await sleep(START_ALIVE_MS);
+    // 期间被 stop 或被重启取代：本次 start 不再写终态
+    if (this.runId !== runIdAtLaunch) return this.state();
+    if (!this.deps.groupAlive(proc.pgid)) {
+      // onExit 若已经写了 crashed/stopped，不要覆盖成 failed
+      if (this.rec.state === "starting") {
+        this.rec.state = "failed";
+        this.rec.lastError = `实例 ${this.cfg.id} 在 ${START_ALIVE_MS}ms 判活窗口内退出`;
+        this.notify();
+      }
+      return this.state();
+    }
+    this.rec.state = "running";
+    this.notify();
+    return this.state();
+  }
+
+  /** 退出处理：先无条件记 lastExit，再做三路状态迁移 */
+  private handleExit(e: { code: number | null; signal: string | null }, runIdAtLaunch: number): void {
+    // 旧 run 的迟到事件直接忽略，也不能动 owned
+    if (runIdAtLaunch !== this.runId) return;
+    this.owned = false;
+    // 无条件写：成功退出的 task 也要有 exitCode，否则 instances.status 读不到 code
+    this.rec.lastExit = { code: e.code, signal: e.signal, at: new Date(this.deps.now()).toISOString() };
+    this.notify();
+
+    if (this.stopping) {
+      // 用户停止或停机：重启策略不得推翻
+      this.rec.state = "stopped";
+      this.notify();
+      return;
+    }
+    if (this.cfg.def.kind === "task" && e.code === 0) {
+      this.rec.state = "stopped";
+      this.rec.desiredState = "stopped";
+      this.notify();
+      return;
+    }
+    this.rec.state = "crashed";
+    this.notify();
+    this.scheduleRestart(e.code);
+  }
+
+  /** 按 restart 策略排程一次退避重启；定时器句柄存下来供 stop 取消 */
+  private scheduleRestart(exitCode: number | null): void {
+    const policy = this.cfg.def.restart;
+    const shouldRestart = policy.policy === "always" || (policy.policy === "on-failure" && exitCode !== 0);
+    if (!shouldRestart) return;
+
+    // 稳定运行超过 resetAfterMs 后清零，避免长跑实例偶尔崩一次就撞上限
+    if (this.startedAtMs !== null && this.deps.now() - this.startedAtMs >= policy.resetAfterMs) {
+      this.rec.restarts = 0;
+    }
+    if (policy.maxRestarts > 0 && this.rec.restarts >= policy.maxRestarts) {
+      this.rec.state = "failed";
+      this.rec.lastError = `实例 ${this.cfg.id} 已达重启上限 ${policy.maxRestarts}，不再重试`;
+      this.notify();
+      return;
+    }
+
+    const delay = nextBackoff(this.rec.restarts, policy.backoff.initialMs, policy.backoff.maxMs);
+    this.rec.restarts += 1;
+    this.notify();
+    this.restartTimer = setTimeout(() => {
+      this.restartTimer = null;
+      if (this.stopping) return;
+      void this.spawn().catch((err: unknown) => {
+        this.rec.state = "failed";
+        this.rec.lastError = errorMessage(err);
+        this.notify();
+      });
+    }, delay);
+  }
+
+  /**
+   * stop / killForShutdown 的共同实现。
+   * writeIntent 为 true 才写 desiredState（用户停止），停机路径保留原意图。
+   */
+  private async halt(force: boolean, writeIntent: boolean): Promise<void> {
+    this.stopping = true;
+    const runIdAtStop = this.runId;
+    try {
+      // 必须排在空守卫之前：backoff 中的实例 pid 是 null，定时器到点会把它重新拉起来
+      this.cancelRestart();
+      if (this.rec.pid === null || this.rec.pgid === null) {
+        this.rec.state = "stopped";
+        this.notify();
+        return;
+      }
+      const pid = this.rec.pid;
+      const pgid = this.rec.pgid;
+      const startTime = this.rec.procStartTime;
+
+      if (!this.deps.groupAlive(pgid)) {
+        // 进程已经死了（crashed 实例）：不需要也无法做身份校验，直接落 stopped
+        this.markStopped(writeIntent);
+        return;
+      }
+      if (!this.owned || startTime === null || !this.deps.matchesIdentity(pid, { startTime })) {
+        // 组还活着但不归本 supervisor：一个信号都不发。
+        // 这条分支绝不能退化成 killGroup——pgid 可能已被系统复用给无关进程组。
+        this.rec.lastError = `无法确认 pgid=${pgid} 的归属，已仅清除追踪；确需回收请手动 kill -TERM -${pgid}`;
+        this.notify();
+        this.clearResidual();
+        return;
+      }
+      try {
+        await this.deps.stopGroup({ pid, pgid, startTime }, force ? 0 : STOP_GRACE_MS);
+      } catch (err) {
+        // stopGroup 抛错：意图不变，不写 desiredState
+        this.rec.lastError = errorMessage(err);
+        this.notify();
+        throw err;
+      }
+      if (this.runId !== runIdAtStop) {
+        // 这一轮已结束，别把新 run 的 pid/pgid 抹成 null
+        this.rec.lastError = "停止期间实例已重新启动，本次收尾写入已丢弃";
+        this.notify();
+        return;
+      }
+      this.markStopped(writeIntent);
+    } finally {
+      this.stopping = false;
+    }
+  }
+
+  /** 收尾：state 落 stopped，按需写 desiredState，清掉 pid/pgid 追踪 */
+  private markStopped(writeIntent: boolean): void {
+    if (writeIntent) this.rec.desiredState = "stopped";
+    this.rec.state = "stopped";
+    this.rec.pid = null;
+    this.rec.pgid = null;
+    this.notify();
+  }
+
+  private cancelRestart(): void {
+    if (this.restartTimer !== null) {
+      clearTimeout(this.restartTimer);
+      this.restartTimer = null;
+    }
+  }
+
+  /** 读进程启动时间；读不到就 null（调用方据此退化成「只清追踪」） */
+  private readStartTime(pid: number): string | null {
+    try {
+      return processIdentity(pid)?.startTime ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  private notify(): void {
+    const snap = this.state();
+    for (const cb of this.listeners) {
+      try {
+        cb(snap);
+      } catch {
+        // 监听器异常不能打断状态机
+      }
+    }
+  }
+}

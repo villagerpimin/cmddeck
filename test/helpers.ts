@@ -4,8 +4,14 @@ import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseConfig } from "../src/shared/schema.ts";
-import type { CommandDef, ProfileDef } from "../src/shared/types.ts";
+import { buildArgv } from "../src/shared/template.ts";
+import type { CommandDef, InstanceId, InstanceStateRecord, ProfileDef } from "../src/shared/types.ts";
+import { groupAlive, matchesIdentity } from "../src/supervisor/identity.ts";
+import { Instance } from "../src/supervisor/instance.ts";
+import type { InstanceConfig, InstanceDeps } from "../src/supervisor/instance.ts";
+import { launch, stopGroup } from "../src/supervisor/launcher.ts";
 import type { Launched, LaunchSpec } from "../src/supervisor/launcher.ts";
+import { InstanceLogger } from "../src/supervisor/logger.ts";
 
 /** 等待 ms 毫秒 */
 export function sleep(ms: number): Promise<void> {
@@ -101,4 +107,51 @@ export function pgrepGroup(pgid: number): string[] {
     // pgrep 退出码 1 = 没有匹配
     return [];
   }
+}
+
+/** 造一份终态字段齐全的 InstanceStateRecord */
+export function rec(over: Partial<InstanceStateRecord> = {}): InstanceStateRecord {
+  return {
+    pid: null,
+    pgid: null,
+    io: "pty",
+    desiredState: "stopped",
+    state: "stopped",
+    startedAt: null,
+    procStartTime: null,
+    command: null,
+    logPath: null,
+    restarts: 0,
+    lastExit: null,
+    lastError: null,
+    ...over,
+  };
+}
+
+/**
+ * 造一个接好真实依赖的 Instance。
+ * cwd 默认取仓库根：测试里的 fixture 都是相对路径（def() 默认 cwd 是 /tmp）。
+ * prior 只在 recOver 给了才传——它是残留进程组守卫的唯一来源。
+ */
+export function mk(
+  defOver: Partial<CommandDef> = {},
+  depsOver: Partial<InstanceDeps> = {},
+  recOver?: Partial<InstanceStateRecord>,
+): Instance {
+  const d = def({ cwd: process.cwd(), ...defOver });
+  const prof = d.profiles[0] ?? profile();
+  const env = buildArgv(d, prof, {}).env;
+  const logPath = join(tmpdir(), `cmddeck-mk-${randomUUID()}.log`);
+  const logger = new InstanceLogger({ filePath: logPath });
+  const deps: InstanceDeps = { launch, stopGroup, matchesIdentity, groupAlive, now: Date.now, ...depsOver };
+  const cfg: InstanceConfig = {
+    id: `${d.id}/${prof.id}` as InstanceId,
+    def: d,
+    profile: prof,
+    logger,
+    env,
+    logPath,
+    prior: recOver ? rec(recOver) : undefined,
+  };
+  return new Instance(cfg, deps);
 }

@@ -63,7 +63,9 @@ export function launch(spec: LaunchSpec): Launched {
     },
     onExit(cb) {
       term.onExit((e) => {
-        cb({ code: e.exitCode, signal: e.signal === undefined ? null : (SIGNAL_NAMES[e.signal] ?? String(e.signal)) });
+        // signal 为 0 / undefined 表示正常退出，记录里记 null 而不是 "0"
+        const sig = e.signal === undefined || e.signal === 0 ? null : (SIGNAL_NAMES[e.signal] ?? String(e.signal));
+        cb({ code: e.exitCode, signal: sig });
       });
     },
     write(data) {
