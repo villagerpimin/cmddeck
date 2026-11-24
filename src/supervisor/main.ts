@@ -37,6 +37,14 @@ export interface InstanceStatus {
   health: HealthResult | null;
 }
 
+/** 首次启动写出来的最小配置：留一句说明，免得用户以为这文件是自动生成的垃圾 */
+const MINIMAL_CONFIG = `# CmdDeck 命令配置。界面里的「新建命令」会往这里追加，直接手改也可以。
+# 字段说明见仓库 README。
+version: 1
+
+commands: []
+`;
+
 /** logs.tail 默认回看的字节数 */
 const TAIL_BYTES = 65536;
 /** 停机看门狗：超过这个时间无论清理到哪一步都退出，避免被 launchd 当成挂死 */
@@ -153,13 +161,29 @@ export async function main(): Promise<void> {
   const configPath = join(home, "commands.yaml");
   const sockPath = join(home, "supervisor.sock");
 
-  // 1. 配置。启动期先做一次一次性读：格式错就地退出，不能带着半份配置跑
+  // 1. 配置。首次启动自动生成一份最小配置：装完挂着就能用，不该先让用户去终端 mkdir。
+  //    配置坏了也不退出——GUI 还要靠这个进程把错误显示出来、并让用户在配置 tab 里修。
   let config: Config;
+  let startupConfigError: string | null = null;
   try {
     config = await loadConfig(configPath);
   } catch (err) {
-    console.error(`加载配置失败（${configPath}）：${describe(err)}`);
-    process.exit(1);
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      try {
+        await mkdir(home, { recursive: true });
+        await writeFile(configPath, MINIMAL_CONFIG, "utf8");
+        config = await loadConfig(configPath);
+        console.warn(`首次启动：已生成 ${configPath}`);
+      } catch (writeErr) {
+        console.error(`生成初始配置失败（${configPath}）：${describe(writeErr)}`);
+        process.exit(1);
+      }
+    } else {
+      // 保留原文件不动，先用空配置把进程撑起来：界面连得上，才有地方显示并修这个错
+      startupConfigError = err instanceof Error ? err.message : String(err);
+      console.error(`加载配置失败（${configPath}）：${describe(err)}；先用空配置启动，等你修好`);
+      config = parseConfig({ version: 1 }, home);
+    }
   }
 
   // 2. 单实例锁。AlreadyRunningError 不是错误，是「已有一个在跑」
@@ -185,8 +209,8 @@ export async function main(): Promise<void> {
   // 每条实例当前用的命令定义指纹：配置改了但实例还在跑时，等它停下来再换（见 swapIfStale）
   const defSignatures = new Map<InstanceId, string>();
   const staleDefs = new Map<InstanceId, { def: CommandDef; profile: ProfileDef; signature: string }>();
-  // 外部改坏配置时的告警文案：保留旧配置、只在 UI 提示，绝不写盘（spec §6.1.1）
-  let configError: string | null = null;
+  // 启动期就坏掉的配置要一路带到 UI：否则进程活了但用户不知道为什么一条命令都没有
+  let configError: string | null = startupConfigError;
 
   const instanceDeps: InstanceDeps = {
     launch,
@@ -201,6 +225,8 @@ export async function main(): Promise<void> {
   // 配置中心：写盘、重载、外部变更都在它里面；watcher 到下面的 load() 才真正启动
   const configStore = new ConfigStore({
     configPath,
+    // 首次 load 若再失败（配置语法坏），回退到上面准备好的那份，让进程活下来
+    initialConfig: config,
     onReload: (next) => {
       configError = null;
       applyConfig(next);

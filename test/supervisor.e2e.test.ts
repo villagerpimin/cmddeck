@@ -11,7 +11,6 @@ import {
   mkTmpDir,
   mkTmpHome,
   pgrepGroup,
-  runSupervisor,
   spawnMain,
   startSupervisor,
   waitFor,
@@ -27,19 +26,30 @@ test("加载 → 启动 → 状态 → 停止", async () => {
     assert.equal((await cli.request<any>("instances.status", { instanceId: "sleeper/default" })).state, "stopped");
   } finally { await stop(); }
 });
-test("配置语法错误：exit 1，stderr 含路径与 ConfigError", async () => {
+test("配置语法错误：进程照常启动，错误经 commands.list 的 configError 报到 UI", async () => {
+  const broken = "version: 1\ncommands: [\n";
   const home = await mkTmpHome();
-  await writeFile(join(home, "commands.yaml"), "version: 1\ncommands: [\n");
-  const r = await runSupervisor(home);
-  assert.equal(r.code, 1);
-  assert.match(r.stderr, /commands\.yaml/);
-  assert.match(r.stderr, /ConfigError|配置/);
+  await writeFile(join(home, "commands.yaml"), broken);
+  const { cli, stop } = await startSupervisor(home);
+  try {
+    const r = await cli.request<any>("commands.list", {});
+    // 进程活着才有地方显示错误：界面连不上就只能去翻日志了
+    assert.deepEqual(r.commands, []);
+    assert.match(String(r.configError), /配置|YAML/);
+    // 坏文件一个字节都不许改
+    assert.equal(await readFile(join(home, "commands.yaml"), "utf8"), broken);
+  } finally { await stop(); }
 });
-test("commands.yaml 不存在：exit 1，stderr 含 ENOENT 与路径", async () => {
-  const r = await runSupervisor(await mkTmpDir());
-  assert.equal(r.code, 1);
-  assert.match(r.stderr, /ENOENT/);
-  assert.match(r.stderr, /commands\.yaml/);
+test("commands.yaml 不存在：自动生成最小配置并正常启动", async () => {
+  const home = await mkTmpDir();
+  const { cli, stop } = await startSupervisor(home);
+  try {
+    const r = await cli.request<any>("commands.list", {});
+    assert.deepEqual(r.commands, []);
+    assert.equal(r.configError, null);
+    const text = await readFile(join(home, "commands.yaml"), "utf8");
+    assert.match(text, /version: 1/);
+  } finally { await stop(); }
 });
 test("io: pipe 命令能启动，输出由子进程直连写入日志文件", async () => {
   const logHome = await mkTmpDir();

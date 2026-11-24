@@ -37,6 +37,10 @@ npm install          # postinstall 会修 node-pty 的 spawn-helper 执行位
 数据目录：`~/Library/Application Support/CmdDeck/`（可用 `CMDECK_HOME` 覆盖）。
 日志目录：`~/Library/Logs/CmdDeck/`（可用 `CMDECK_LOG_HOME` 覆盖）。
 
+首次启动会自动生成一份最小 `commands.yaml`（`version: 1` + 空 `commands`），
+不需要先手工建目录或文件。配置写坏了也不会让 supervisor 退出：
+进程照常起来、错误在界面顶部常驻显示，改好文件后自动重载，不用重启。
+
 `commands.yaml` 最小示例：
 
 ```yaml
@@ -133,7 +137,7 @@ node src/cli/main.ts uninstall
 ## 开发
 
 ```bash
-npm test          # 225 条测试（supervisor / 配置读写 / GUI bridge / 进程拉起 / 纯函数）
+npm test          # 228 条测试（supervisor / 配置读写 / GUI bridge / 进程拉起 / 纯函数）
 npm run typecheck # supervisor 与 app 两套 tsconfig
 ./scripts/acceptance.sh   # 端到端验收：真启停一个实例、检查无残留进程组
 ```

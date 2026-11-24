@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { ConfigError } from "../src/shared/schema.ts";
+import { ConfigError, parseConfig } from "../src/shared/schema.ts";
 import { ConfigStore, ConflictError } from "../src/supervisor/config-store.ts";
 import type { ConfigStoreOptions } from "../src/supervisor/config-store.ts";
 import type { Config } from "../src/shared/types.ts";
@@ -150,4 +150,64 @@ test("close 之后外部改动不再触发 onReload", async () => {
   await writeFile(path, withExtra("second"), "utf8");
   await sleep(150);
   assert.equal(count, seen);
+});
+
+// ===== 首次加载失败时的兜底（GUI 场景：配置坏了也别让进程退出，否则界面没地方修）=====
+
+/** 造一个合法的空配置当兜底 */
+function emptyConfig(baseDir: string): Config {
+  return parseConfig({ version: 1 }, baseDir);
+}
+
+test("首次 load 遇到坏 YAML：有 initialConfig 就回退到它并回报错误，不抛", async () => {
+  const dir = await mkTmpDir();
+  const path = join(dir, "commands.yaml");
+  await writeFile(path, "version: 1\ncommands:\n  - id: x\n    cmd: [unclosed\n", "utf8");
+
+  const errors: string[] = [];
+  const store = new ConfigStore({
+    configPath: path,
+    watch: false,
+    initialConfig: emptyConfig(dir),
+    onError: (err) => errors.push(err.message),
+  });
+
+  const config = await store.load();
+  assert.deepEqual(config.commands, []);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0] ?? "", /YAML 解析失败/);
+  store.close();
+});
+
+test("首次 load 遇到坏 YAML：没有 initialConfig 时照旧抛（启动期硬失败的老行为不变）", async () => {
+  const dir = await mkTmpDir();
+  const path = join(dir, "commands.yaml");
+  await writeFile(path, "version: 1\ncommands:\n  - id: x\n    cmd: [unclosed\n", "utf8");
+
+  const store = new ConfigStore({ configPath: path, watch: false });
+  await assert.rejects(() => store.load(), (err: unknown) => err instanceof ConfigError);
+  store.close();
+});
+
+test("坏配置 + watcher：文件被改好后自动重载，错误随之清空", async () => {
+  const dir = await mkTmpDir();
+  const path = join(dir, "commands.yaml");
+  await writeFile(path, "version: 1\ncommands:\n  - id: x\n    cmd: [unclosed\n", "utf8");
+
+  const reloaded: Config[] = [];
+  const store = new ConfigStore({
+    configPath: path,
+    watch: true,
+    debounceMs: 20,
+    initialConfig: emptyConfig(dir),
+    onReload: (next) => reloaded.push(next),
+  });
+
+  const first = await store.load();
+  assert.deepEqual(first.commands, []);
+
+  await writeFile(path, BASE, "utf8");
+  await waitFor(() => reloaded.length > 0, 3000, "修好文件后触发一次 onReload");
+  assert.deepEqual(reloaded[0]?.commands.map((c) => c.id), ["a", "b"]);
+  store.close();
 });

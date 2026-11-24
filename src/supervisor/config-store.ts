@@ -27,6 +27,11 @@ export interface ConfigStoreOptions {
   onReload?: (config: Config) => void;
   /** 外部改动带来的语法/校验错误：保留上一份可用配置，只回报不写盘 */
   onError?: (err: Error) => void;
+  /**
+   * 首次 load 就失败时的兜底配置。
+   * GUI 场景下配置坏掉不该让进程退出——否则界面连不上，用户也没地方修。
+   */
+  initialConfig?: Config;
   watch?: boolean;
   debounceMs?: number;
 }
@@ -71,6 +76,8 @@ export class ConfigStore {
 
   constructor(opts: ConfigStoreOptions) {
     this.configPath = opts.configPath;
+    // 兜底配置：首次 load 失败时 fail() 会回退到它，而不是把错往上抛让进程退出
+    this.config = opts.initialConfig ?? null;
     this.onReload = opts.onReload;
     this.onError = opts.onError;
     this.debounceMs = opts.debounceMs ?? DEFAULT_DEBOUNCE_MS;
@@ -87,14 +94,20 @@ export class ConfigStore {
   mtime(): number {
     return this.mtimeMs;
   }
-
-  /** 初次加载：失败直接抛（supervisor 启动期要立刻退出） */
   async load(): Promise<Config> {
-    const snapshot = await readDocFile(this.configPath);
-    const config = this.parse(snapshot.text);
-    this.config = config;
-    this.mtimeMs = snapshot.mtimeMs;
+    try {
+      const snapshot = await readDocFile(this.configPath);
+      this.config = this.parse(snapshot.text);
+      this.mtimeMs = snapshot.mtimeMs;
+    } catch (err) {
+      // 读不到或解析不了：有 initialConfig 就回退到它（否则照旧往上抛）。
+      // mtime 归零，watcher 一看到文件变化就会重载——用户在界面外把文件改好能自动恢复。
+      this.mtimeMs = 0;
+      this.fail(err);
+    }
     if (this.shouldWatch && this.watcher === null) this.startWatch();
+    const config = this.config;
+    if (config === null) throw new Error(`配置从未成功加载：${this.configPath}`);
     return config;
   }
 
