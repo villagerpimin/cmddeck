@@ -333,12 +333,12 @@ spawn(shell[0], ["-lc", resolvedCmd], {
 | 值 | 实现 | 得到 | 失去 |
 |---|---|---|---|
 | `pty`（默认） | node-pty | 颜色、进度条、可发送输入 | 子进程的 master fd 握在 supervisor 手里 |
-| `pipe` | `spawn` + 管道 | 进程完全独立于 supervisor 生命周期、stdout/stderr 分离 | 无 TTY（部分工具会关掉颜色/进度条），不能交互 |
+| `pipe` | `spawn` + **stdout/stderr 直接重定向到该实例的日志文件**（fd，不经 supervisor 管道） | 进程完全独立、supervisor 崩溃后仍能继续写日志、可被安全接管 | 无 TTY；实时推送靠 tail 文件（约 100 ms 延迟）；不能交互 |
 
 **supervisor 崩溃时**，两种模式的语义不同，必须写死：
 
-- `pty` 实例：master 关闭 → 子进程收到 SIGHUP 退出 → `KeepAlive` 拉起 supervisor 后按 `desiredState` 重启，日志记一条"supervisor 异常退出，N 个实例被重启"。
-- `pipe` 实例：子进程继续跑。supervisor 重启后按 **pid + 命令行 + 进程启动时长** 三项身份重新接管；任一对不上视为已死，走重启策略。**绝不用 `kill -0 pgid` 单独判定**——PID/PGID 会被系统复用，误判会把信号发给无关进程组。
+- `pty` 实例：master 关闭 → 子进程收到 SIGHUP 退出 → `KeepAlive` 拉起 supervisor 后按 `desiredState` 重启，**重启前必须确认旧进程组已消失**（忽略 SIGHUP 或用 `nohup`/`setsid` 的进程要被回收，否则同一 profile 会变成两个并发实例），日志记一条"supervisor 异常退出，N 个实例被重启"。
+- `pipe` 实例：子进程继续跑，日志仍在写文件（fd 直连，不依赖 supervisor）。supervisor 重启后按 **pid + 命令行 + 进程启动时长 + 仍持有该日志 fd** 四项校验重新接管；任一不符视为已死，**先确认旧进程组已消失**再走重启策略。**绝不用 `kill -0 pgid` 单独判定**——PID/PGID 会被系统复用，误判会把信号发给无关进程组。
 
 `KeepAlive` 必须配 `ThrottleInterval: 10`。supervisor 自身 10 分钟内启动失败 3 次，写 `supervisor.failed` 标记并停止自动拉起；UI 读到该标记时显式提示，避免崩溃循环把整机拖住。
 
@@ -510,12 +510,12 @@ v1 的"编排"限定为**分组 + 依赖顺序**，不做条件触发和定时�
 | 关闭窗口 | 窗口隐藏，supervisor 与命令继续运行；托盘保留 |
 | 退出应用（Cmd+Q） | 仅退出 UI；除非选择"退出并停止全部命令" |
 | UI 崩溃 | 不影响 supervisor |
-| supervisor 崩溃 | `KeepAlive`（`ThrottleInterval: 10`）拉起：`pty` 实例随 SIGHUP 退出后按 `desiredState` 重启；`pipe` 实例按 pid + 命令行 + 启动时长三项身份重新接管，任一对不上则标 `crashed` 走重启策略；10 分钟内连续失败 3 次写 `supervisor.failed` 并停止自动拉起 |
+| supervisor 崩溃 | `KeepAlive={SuccessfulExit:false}`（`ThrottleInterval: 10`）拉起：`pty` 实例随 SIGHUP 退出后按 `desiredState` 重启，**重启前先确认旧进程组已消失**；`pipe` 实例按 pid + 命令行 + 启动时长 + 日志 fd 四项身份重新接管，任一不符则标 `crashed` 走重启策略；10 分钟内连续失败 3 次写 `supervisor.failed` 并停止自动拉起 |
 | 机器重启 | launchd 拉起 supervisor，按 `desiredState` reconcile |
 | 磁盘满 | 日志写入失败只记一条告警，不阻断进程管理 |
 | 配置被删 | 启动时报错并在 UI 标红，不静默失败 |
 
-**launchd 注册**：首次启动时由 app 写入 `~/Library/LaunchAgents/com.local.cmddeck.supervisor.plist`，`RunAtLoad=true`、`KeepAlive=true`、`StandardOutPath` 指向 `~/Library/Logs/CmdDeck/supervisor.log`。app 升级导致路径变化时重写 plist 并 `launchctl bootout/bootstrap`。
+**launchd 注册**：首次启动时由 app 写入 `~/Library/LaunchAgents/com.local.cmddeck.supervisor.plist`，`RunAtLoad=true`、`KeepAlive={SuccessfulExit: false}`（正常退出不重拉、崩溃才重拉）、`ThrottleInterval=10`、`StandardOutPath` 指向 `~/Library/Logs/CmdDeck/supervisor.log`。app 升级导致路径变化时重写 plist 并 `launchctl bootout/bootstrap`。
 
 ---
 
