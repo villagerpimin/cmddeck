@@ -107,6 +107,21 @@ async function waitGroupGone(pgid: number, timeoutMs: number): Promise<boolean> 
 }
 
 /**
+ * 发 SIGKILL，容忍 macOS 的 EPERM。
+ * macOS 实测：进程组正在解体（SIGTERM 刚送达、组还没散完）时 `kill(-pgid, SIGKILL)`
+ * 返回 EPERM 而不是 ESRCH。身份校验已在调用方通过，所以这不是权限问题，而是「信号没送达、
+ * 组正在消失」；最终结果交给 waitGroupGone 判定。不容忍的话，force 停止（graceMs=0）
+ * 几乎必然在这一步抛错。
+ */
+function killGroupForcing(pgid: number): void {
+  try {
+    killGroup(pgid, "SIGKILL");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "EPERM") throw err;
+  }
+}
+
+/**
  * 优雅停止一个进程组：SIGTERM → 宽限期内等组解散 → SIGKILL → 再等 2s。
  * 身份校验必须在发信号之前：pgid 会被系统复用给无关进程组，身份不符时一个信号都不能发。
  */
@@ -119,7 +134,7 @@ export async function stopGroup(
   }
   killGroup(t.pgid, "SIGTERM");
   if (await waitGroupGone(t.pgid, graceMs)) return;
-  killGroup(t.pgid, "SIGKILL");
+  killGroupForcing(t.pgid);
   if (await waitGroupGone(t.pgid, SIGKILL_WAIT_MS)) return;
   throw new Error(`进程组 pgid=${t.pgid} 在 SIGKILL 后仍存活`);
 }
