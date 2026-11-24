@@ -1,0 +1,14 @@
+{
+  "name": "cmddeck",
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "postinstall": "node scripts/postinstall.mjs",
+    "test": "node --test \"test/**/*.test.ts\"",
+    "typecheck": "tsc --noEmit",
+    "supervisor": "node src/supervisor/main.ts",
+    "ctl": "node src/cli/main.ts"
+  },
+  "dependencies": { "node-pty": "^1.1.0", "yaml": "^2.9.1", "zod": "^4.6.7" },
+  "devDependencies": { "typescript": "^7.0.2", "@types/node": "^24.0.0" }
+}
