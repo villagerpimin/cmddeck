@@ -1,5 +1,5 @@
 import { readFileSync, statSync } from "node:fs";
-import { mkdir, rename, stat, writeFile } from "node:fs/promises";
+import { mkdir, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { dataHome, instanceLogPath, logHome } from "../shared/home.ts";
 import { loadConfig, parseConfig } from "../shared/schema.ts";
@@ -128,8 +128,16 @@ async function writeTextAtomic(path: string, content: string, expectedMtime?: nu
   }
   await mkdir(dirname(path), { recursive: true });
   const tmp = `${path}.tmp`;
-  await writeFile(tmp, content, "utf8");
-  await rename(tmp, path);
+  try {
+    await writeFile(tmp, content, "utf8");
+    await rename(tmp, path);
+  } catch (err) {
+    // 失败也要清掉临时文件：不给用户留半份文件
+    await unlink(tmp).catch(() => {
+      // 本来就没写出来
+    });
+    throw err;
+  }
   return (await stat(path)).mtimeMs;
 }
 
