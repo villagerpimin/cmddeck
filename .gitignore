@@ -1,0 +1,31 @@
+# macOS
+.DS_Store
+
+# Node
+node_modules/
+npm-debug.log*
+yarn-error.log*
+
+# 构建产物
+dist/
+out/
+build/
+*.tsbuildinfo
+
+# 开发期数据（supervisor socket、pid、本地配置）
+.dev-data/
+
+# 日志
+*.log
+logs/
+
+# 测试与覆盖率
+coverage/
+.playwright/
+
+# 本地环境
+.env
+.env.local
+
+# LSP 索引本地缓存
+.serena/
