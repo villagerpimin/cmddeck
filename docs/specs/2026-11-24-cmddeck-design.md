@@ -507,7 +507,7 @@ v1 的"编排"限定为**分组 + 依赖顺序**，不做条件触发和定时�
 
 | 事件 | 行为 |
 |---|---|
-| 关闭窗口 | 窗口隐藏，supervisor 与命令继续运行；托盘保留 |
+| 关闭窗口 | 窗口隐藏、Dock 图标收起（降到 accessory，只剩菜单栏图标；Cmd-Tab 里也不再出现），supervisor 与命令继续运行；托盘保留，点托盘或 `Cmd+K` 恢复窗口并把 Dock 图标带回来 |
 | 退出应用（Cmd+Q） | 仅退出 UI；除非选择"退出并停止全部命令" |
 | UI 崩溃 | 不影响 supervisor |
 | supervisor 崩溃 | `KeepAlive={SuccessfulExit:false}`（`ThrottleInterval: 10`）拉起：`pty` 实例随 SIGHUP 退出后按 `desiredState` 重启，**重启前先确认旧进程组已消失**；`pipe` 实例按 pid + 命令行 + 启动时长 + 日志 fd 四项身份重新接管，任一不符则标 `crashed` 走重启策略；10 分钟内连续失败 3 次写 `supervisor.failed` 并停止自动拉起 |

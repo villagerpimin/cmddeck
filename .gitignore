@@ -31,3 +31,6 @@ coverage/
 
 # LSP 索引本地缓存
 .serena/
+
+# IDE / 编辑器
+.idea/

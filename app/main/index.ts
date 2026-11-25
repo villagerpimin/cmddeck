@@ -35,10 +35,81 @@ let supervisorProc: SupervisorProcess | null = null;
 let tray: Tray | null = null;
 /** 关窗只是隐藏；只有真正退出（Cmd+Q / 托盘退出）才走 close */
 let quitting = false;
+
+/** 页面还没加载完用户就点了红叉：这种时候 ready-to-show 不能再把窗口弹回来 */
+let hiddenByUser = false;
 /** 托盘菜单用的实例缓存：由 state 事件维护，首次启动时拉一次全量 */
 const trayInstances = new Map<string, TrayInstance>();
 
+/**
+ * 恢复 regular 之后 1 秒内再切回 accessory，macOS 会留下多余的 Dock 图标。
+ * FlClash 的 WindowVisibilityController 对同一个坑的处理也是「只推迟隐藏」，
+ * 而不是把恢复一起排队——排队会让窗口先以 accessory 身份画一帧，再被 policy 翻转重排一次。
+ */
+const DOCK_SETTLE_MS = 1000;
+/** 最近一次恢复 regular 之后开的静默计时器；非 null 说明还在 settle 窗口内 */
+let dockSettleTimer: ReturnType<typeof setTimeout> | null = null;
+/** settle 窗口内又关窗了：等计时器到点再真正收走 Dock 图标 */
+let dockHidePending = false;
+
+/** 立即切 policy，不排队：恢复必须和窗口同一时刻发生 */
+function applyDockVisible(visible: boolean): void {
+  if (process.platform !== "darwin") return;
+  const dock = app.dock;
+  if (dock === undefined) return;
+  if (dock.isVisible() === visible) return;
+  if (visible) {
+    dock.show().catch((err: unknown) => { console.error("Dock 图标恢复失败:", err); });
+  } else {
+    dock.hide();
+  }
+}
+
+/** 隐藏要避开 settle 窗口：1 秒内刚恢复过就交给计时器兜底 */
+function settleDockHide(): void {
+  if (dockSettleTimer !== null) {
+    dockHidePending = true;
+    return;
+  }
+  applyDockVisible(false);
+}
+
+function armDockSettle(): void {
+  if (dockSettleTimer !== null) clearTimeout(dockSettleTimer);
+  dockSettleTimer = setTimeout(() => {
+    dockSettleTimer = null;
+    if (!dockHidePending) return;
+    dockHidePending = false;
+    applyDockVisible(false);
+  }, DOCK_SETTLE_MS);
+}
+
+/**
+ * 显示窗口。顺序和 FlClash 一致：先把窗口摆出来并拿到焦点，再立刻切 regular。
+ * 反过来的顺序（窗口先出来、Dock 图标晚到）会让窗口先以 accessory 身份画一帧，
+ * policy 翻转后又重排一次——看起来就像界面被重新加载了。
+ */
+function showWindow(): void {
+  if (win === null) return;
+  hiddenByUser = false;
+  dockHidePending = false;
+  win.show();
+  win.focus();
+  applyDockVisible(true);
+  armDockSettle();
+  refreshTray();
+}
+
+/** 关窗后只留菜单栏图标，命令继续跑（spec §13） */
+function hideToTray(): void {
+  hiddenByUser = true;
+  win?.hide();
+  settleDockHide();
+  refreshTray();
+}
+
 function makeWindow(): BrowserWindow {
+  hiddenByUser = false;
   const w = new BrowserWindow({
     width: 1180,
     height: 760,
@@ -56,15 +127,23 @@ function makeWindow(): BrowserWindow {
     },
   });
 
-  w.once("ready-to-show", () => { w.show(); });
+  w.once("ready-to-show", () => {
+    // 加载期间用户可能已经点红叉收进托盘了：这时不能再把窗口弹回来，
+    // 否则会出现「Dock 图标已经没了、窗口却亮着」的不一致状态
+    if (!hiddenByUser) w.show();
+  });
 
-  // 关窗 = 隐藏，命令继续跑（spec §13）
+  // 关窗 = 隐藏 + 收起 Dock 图标，命令继续跑（spec §13）
   w.on("close", (e) => {
     if (!quitting) {
       e.preventDefault();
-      w.hide();
+      hideToTray();
     }
   });
+
+  // 窗口可见性变了，托盘里「显示/打开 CmdDeck」的文案要跟着变
+  w.on("show", refreshTray);
+  w.on("hide", refreshTray);
 
   w.webContents.setWindowOpenHandler(({ url }) => {
     void shell.openExternal(url);
@@ -141,8 +220,7 @@ async function onTrayClick(id: string): Promise<void> {
     return;
   }
   if (id === "show") {
-    win?.show();
-    win?.focus();
+    showWindow();
     return;
   }
   if (id.startsWith("stop:")) {
@@ -256,22 +334,18 @@ void app.whenReady().then(async () => {
 
   tray = new Tray(trayImage());
   refreshTray();
-  tray.on("click", () => {
-    win?.show();
-    win?.focus();
-  });
+  tray.on("click", () => { showWindow(); });
 
   // Cmd+K：唤起窗口并让 renderer 打开搜索面板
   globalShortcut.register("CommandOrControl+K", () => {
     if (win === null) return;
-    win.show();
-    win.focus();
+    showWindow();
     win.webContents.send("cmddeck:focus-search");
   });
 
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) win = makeWindow();
-    else win?.show();
+    else showWindow();
   });
 });
 
