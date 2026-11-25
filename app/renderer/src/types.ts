@@ -70,6 +70,7 @@ export interface CmdDeckApi {
   supervisorInfo(): Promise<SupervisorInfo>;
   startSupervisor(): Promise<{ started: boolean; error: string | null }>;
   stopSupervisor(): Promise<{ stopped: boolean; error: string | null }>;
+  restartSupervisor(): Promise<{ restarted: boolean; error: string | null }>;
 }
 
 declare global {

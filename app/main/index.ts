@@ -233,6 +233,12 @@ ipcMain.handle("cmddeck:supervisor-stop", async () => {
   return { stopped, error: supervisorProc.error };
 });
 
+ipcMain.handle("cmddeck:supervisor-restart", async () => {
+  if (supervisorProc === null) throw new Error("supervisor 启动器未初始化");
+  const restarted = await supervisorProc.restart();
+  return { restarted, error: supervisorProc.error };
+});
+
 ipcMain.handle("cmddeck:status", () => bridge?.currentStatus() ?? "disconnected");
 
 ipcMain.handle("cmddeck:request", async (_e, method: unknown, params: unknown) => {

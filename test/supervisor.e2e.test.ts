@@ -502,3 +502,21 @@ test("logs.clear 清空日志文件，之后进程继续写也不留空洞", asy
     assert.doesNotMatch(text, /one/);
   } finally { await stop(); }
 });
+
+test("server.shutdown：先回收受管实例再退出，socket 不留给下一次启动", async () => {
+  const home = await mkTmpHome({ commands: [{ id: "sleeper", name: "sleeper", cmd: "sleep 30", cwd: "/tmp" }] });
+  const { cli, proc, stop } = await startSupervisor(home);
+  try {
+    await cli.request("instances.start", { instanceId: "sleeper/default" });
+    const running = await cli.request<any>("instances.status", { instanceId: "sleeper/default" });
+    const pid = running.pid;
+    assert.ok(typeof pid === "number");
+
+    // 响应可能在进程退出时被截断，能拿到算拿不到也无所谓
+    await cli.request("server.shutdown").catch(() => undefined);
+    await waitFor(() => proc.exitCode !== null, 10_000, "supervisor 应该自行退出");
+
+    assert.equal(groupAlive(pid), false);
+    assert.equal(existsSync(join(home, "supervisor.sock")), false);
+  } finally { await stop(); }
+});

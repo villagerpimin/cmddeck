@@ -4,6 +4,7 @@ import { closeSync, mkdirSync, openSync } from "node:fs";
 import { connect } from "node:net";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { RpcClient } from "../../src/supervisor/ipc.ts";
 import { logHome } from "../../src/shared/home.ts";
 
 /** 探测 socket 上是否真的有 supervisor 在监听（连上就算，不发请求） */
@@ -24,6 +25,33 @@ function canConnect(sockPath: string, timeoutMs = 400): Promise<boolean> {
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => { setTimeout(r, ms); });
+
+/**
+ * 请一个「不是本界面拉起的」supervisor 自己优雅退出。
+ * 响应可能随进程退出被截断，所以只要求请求送达；是否真的退出由 waitUntilDown 判断。
+ */
+async function requestShutdown(sockPath: string): Promise<boolean> {
+  const cli = new RpcClient(sockPath);
+  try {
+    await cli.connect();
+    await cli.request("server.shutdown").catch(() => undefined);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    await cli.close().catch(() => {});
+  }
+}
+
+/** 等到 socket 不再可连：supervisor 的 listen 一关，它就在退出路上了 */
+async function waitUntilDown(sockPath: string, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!(await canConnect(sockPath))) return true;
+    await sleep(100);
+  }
+  return false;
+}
 
 export interface SupervisorProcessOptions {
   /** supervisor 的 unix socket；用它判断「是否已经在跑」 */
@@ -176,6 +204,37 @@ export class SupervisorProcess {
     try { process.kill(pid, "SIGKILL"); } catch { /* 已经退出 */ }
     this.lastError = `supervisor 未在 ${timeoutMs}ms 内退出，已强制结束`;
     return true;
+  }
+
+  /**
+   * 重启 supervisor：不管它是本次界面拉起的、launchd 托管的，还是终端里手动起的。
+   *
+   * - 自己拉起的：SIGTERM 走优雅退出；
+   * - 别人的：发一次 server.shutdown 让它自己退（socket 是 0600，边界等同本机用户权限）。
+   *
+   * 等 socket 静默后再按常规 start：若这期间已被 launchd 重新拉起，start 返回 false，
+   * 但那同样是新的 supervisor，依然算重启成功。
+   */
+  async restart(timeoutMs = 15_000): Promise<boolean> {
+    this.lastError = null;
+
+    const stopped = await this.stop(timeoutMs);
+    if (!stopped) {
+      const requested = await requestShutdown(this.sockPath);
+      if (!requested) {
+        this.lastError = "无法通知 supervisor 退出（它可能已经不在，或 socket 不可写）";
+        return false;
+      }
+      if (!(await waitUntilDown(this.sockPath, timeoutMs))) {
+        this.lastError = `supervisor 已收到退出请求，但 ${timeoutMs}ms 后仍在监听（可能由 launchd 自动重启，可稍后看状态）`;
+        return false;
+      }
+    }
+
+    if (await this.start()) return true;
+    // start 没拉起不代表失败：socket 可连说明已经有新的 supervisor 在跑
+    if (await canConnect(this.sockPath)) return true;
+    return this.lastError === null;
   }
 
   /** GUI 退出时调用：只解绑引用，绝不杀进程（常驻任务要继续跑） */

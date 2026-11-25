@@ -85,6 +85,11 @@ npm run dist                # 打 dmg → release/CmdDeck-<ver>-arm64.dmg
 不需要先开终端挂后台进程。点「停止 supervisor」走它的优雅退出：先停常驻命令、flush 状态、释放锁。
 `CMDECK_NO_AUTOSTART=1` 可关掉自动拉起（只想看日志时用）。
 
+顶部还有「重启 supervisor」：停掉再拉起，受管命令短暂中断后按配置恢复。
+覆盖安装新版本后旧 supervisor 仍会常驻（升级不会替换它），用这个按钮换到新代码；
+不是界面拉起的（launchd / 终端里手动起的）也能重启——界面发一次 `server.shutdown`
+请它自己优雅退出，再接手下一次启动，不直接发信号。
+
 GUI 拉起的 supervisor 是**独立进程组**（detached + unref）：关窗、退出应用都不带走它，
 常驻任务照跑；下次打开 GUI 直接连上。它只管自己拉起的那个进程——
 launchd 或你在终端里起的 supervisor，界面只连不杀。
@@ -111,7 +116,8 @@ npm run supervisor            # 或者前台跑一个
 - **日志**：增量流；右上「清空日志」截断文件（进程还在跑也能清，append 模式不会留空洞）。
 
 左侧列表右键命令即复制（顶部会闪一下「命令已复制」）。
-分组可新建 / 重命名 / 删除：组头「⋯」打开操作，侧栏底部「+ 新建分组」。
+分组可新建 / 重命名 / 删除：组头「⋯」打开操作，侧栏底部「+ 新建分组」（只填名称，id 由程序生成）。
+命令可以拖到别的分组上换组：拖的是命令，多 profile 会一起走；拖到「未分组」区就是移出分组。
 `Cmd+K` 打开命令面板；配置保存后若实例在跑，会提示「需要重启才生效」。
 
 ## 命令行（cmddeckctl）
@@ -139,7 +145,7 @@ node src/cli/main.ts uninstall
 - **崩溃恢复**：`pty` 实例重启前必先确认旧进程组消失；`pipe` 实例按 `pid + 启动时间 + 日志 fd` 四项校验接管。
 - **不误杀别人的进程**：不归本 supervisor 的进程组一个信号都不发；身份无法确认时宁可报错不启动。
 - **健康检查**：`tcp` / `http` / `process`，连续失败标 `unhealthy`，只标注不自动重启。
-- **GUI 托管 supervisor 而不接管它**：只拉起、只连、只停自己 spawn 的那个进程；已在跑（launchd / 终端）时只探测不重复启动，也不会给它发任何信号。子进程 detached + unref，退出 GUI 不会带走常驻任务。
+- **GUI 托管 supervisor 而不接管它**：只拉起、只连、只停自己 spawn 的那个进程；已在跑（launchd / 终端）时只探测不重复启动，也不会给它发任何信号（「重启 supervisor」是例外：走 `server.shutdown` RPC 请它自己退出）。子进程 detached + unref，退出 GUI 不会带走常驻任务。
 - **改 YAML 绝不重建文档**：一律在既有 `Document` 上原位改节点，注释与未知字段原样保留；只写调用方显式给出的键，补出来的默认值不落盘。
 - **写盘两道闸**：mtime 冲突检测（不对就不覆盖）+ 写前跑一遍 `parseConfig` 校验（不过就一个字节都不写）。
 - **文件写入白名单**：只允许写各 profile 的 `files[]` 与 `notesFile`；越界路径**读**可以，**写**一律拒绝。
@@ -151,7 +157,7 @@ node src/cli/main.ts uninstall
 ## 开发
 
 ```bash
-npm test          # 239 条测试（supervisor / 配置读写 / GUI bridge / 进程拉起 / 纯函数）
+npm test          # 254 条测试（supervisor / 配置读写 / GUI bridge / 进程拉起 / 纯函数）
 npm run typecheck # supervisor 与 app 两套 tsconfig
 ./scripts/acceptance.sh   # 端到端验收：真启停一个实例、检查无残留进程组
 ```

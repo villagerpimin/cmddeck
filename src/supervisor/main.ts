@@ -716,6 +716,15 @@ export async function main(): Promise<void> {
         return { ok: true };
       },
       "logs.tail": async (params: any) => tail(params),
+      /**
+       * 请求 supervisor 自己退出。GUI 的「重启 supervisor」用它换掉不是自己拉起的那种
+       * （launchd 托管、终端里手动起的）。socket 是 0600，边界等同于本机用户权限。
+       */
+      "server.shutdown": async () => {
+        // 先让响应发出去，再走正常停机：回收实例 → flush → 释放锁 → exit
+        setTimeout(() => { shutdown(); }, 50);
+        return { ok: true };
+      },
       "status.ping": async () => ({ ok: true, pid: process.pid }),
     };
   }

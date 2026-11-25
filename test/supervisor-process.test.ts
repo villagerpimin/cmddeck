@@ -27,12 +27,31 @@ function canConnect(sockPath: string, timeoutMs = 300): Promise<boolean> {
 const sleep = (ms: number): Promise<void> => new Promise((r) => { setTimeout(r, ms); });
 
 /**
- * 假 supervisor：只做「监听 unix socket + 收到 SIGTERM 就干净退出」。
- * 真 supervisor 依赖构建产物与完整配置，单测里用这个替身更快也更稳。
+ * 假 supervisor：监听 unix socket、按 NDJSON 回最小响应、收到 SIGTERM 或
+ * server.shutdown 就干净退出。真 supervisor 依赖构建产物与完整配置，
+ * 单测里用这个替身更快也更稳。
  */
 const FAKE_SUPERVISOR = `
 const { createServer } = require("node:net");
-const server = createServer((s) => { s.end(); });
+const server = createServer((s) => {
+  let buf = "";
+  s.on("data", (d) => {
+    buf += d.toString();
+    let cut;
+    while ((cut = buf.indexOf("\\n")) !== -1) {
+      const line = buf.slice(0, cut);
+      buf = buf.slice(cut + 1);
+      let req;
+      try { req = JSON.parse(line); } catch { continue; }
+      if (req.method === "server.shutdown") {
+        s.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { ok: true } }) + "\\n");
+        setTimeout(() => { server.close(() => process.exit(0)); }, 20);
+        continue;
+      }
+      s.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, error: { code: -32601, message: "no method" } }) + "\\n");
+    }
+  });
+});
 server.listen(process.env.FAKE_SOCK);
 process.on("SIGTERM", () => { server.close(() => process.exit(0)); });
 `;
@@ -163,6 +182,58 @@ test("入口不存在时报可读错误，而不是抛异常", async () => {
     assert.notEqual(p.error, null);
     assert.match(p.error ?? "", /退出|超时|ENOENT/);
   } finally {
+    await rm(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("restart() 自己拉起的：换新进程，socket 仍可连", async () => {
+  const f = await makeFixture();
+  const p = makeLauncher(f);
+  try {
+    assert.equal(await p.start(), true);
+    const first = p.managedPid;
+    assert.notEqual(first, null);
+
+    assert.equal(await p.restart(), true);
+    assert.notEqual(p.managedPid, null);
+    assert.notEqual(p.managedPid, first);
+    assert.equal(await canConnect(f.sockPath), true);
+    assert.equal(p.error, null);
+  } finally {
+    await p.stop().catch(() => {});
+    await rm(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("restart() 别人拉起的：先 server.shutdown 让它退出，再由本进程拉起", async () => {
+  const f = await makeFixture();
+  const external = spawn(process.execPath, [f.entryPath], {
+    env: { ...process.env, FAKE_SOCK: f.sockPath },
+    stdio: "ignore",
+  });
+  const p = makeLauncher(f);
+  try {
+    for (let i = 0; i < 40; i++) {
+      if (await canConnect(f.sockPath)) break;
+      await sleep(50);
+    }
+    assert.equal(await canConnect(f.sockPath), true);
+    assert.equal(p.managedPid, null);          // 不是自己拉起的
+    assert.equal(await p.stop(), false);       // 也就不能直接 stop
+
+    assert.equal(await p.restart(), true);
+    assert.notEqual(p.managedPid, null);       // 重启后由本进程拉起
+    assert.equal(await canConnect(f.sockPath), true);
+
+    // 外部那个确实退出了
+    for (let i = 0; i < 40; i++) {
+      if (external.exitCode !== null) break;
+      await sleep(50);
+    }
+    assert.notEqual(external.exitCode, null);
+  } finally {
+    try { external.kill("SIGTERM"); } catch { /* 已退出 */ }
+    await p.stop().catch(() => {});
     await rm(f.dir, { recursive: true, force: true });
   }
 });

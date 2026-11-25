@@ -55,6 +55,13 @@ const api = {
   /** 停掉本次界面拉起的 supervisor；不是本次拉起的返回 stopped:false */
   stopSupervisor: (): Promise<{ stopped: boolean; error: string | null }> =>
     ipcRenderer.invoke("cmddeck:supervisor-stop") as Promise<{ stopped: boolean; error: string | null }>,
+
+  /**
+   * 重启 supervisor：本次界面拉起的走 SIGTERM，别人拉起的走 server.shutdown。
+   * 期间受管命令会停掉并按配置恢复。
+   */
+  restartSupervisor: (): Promise<{ restarted: boolean; error: string | null }> =>
+    ipcRenderer.invoke("cmddeck:supervisor-restart") as Promise<{ restarted: boolean; error: string | null }>,
 };
 
 contextBridge.exposeInMainWorld("cmddeck", api);

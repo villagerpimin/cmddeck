@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { DragEvent as ReactDragEvent } from "react";
 import type { CommandInfo, ConfigFileEntry, InstanceStatus, SupervisorInfo } from "./types.ts";
 import type { CommandsListResult } from "./lib/api.ts";
 import { errText, rpc } from "./lib/api.ts";
@@ -81,6 +82,11 @@ export default function App() {
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   /** 展开「⋯」操作的分组 id */
   const [groupMenu, setGroupMenu] = useState<string | null>(null);
+  /** 正在拖的命令 id：ref 给 dragover 同步读，state 只用来给同一命令的所有行加样式 */
+  const dragCommandRef = useRef<string | null>(null);
+  const [dragCommand, setDragCommand] = useState<string | null>(null);
+  /** 当前悬停的分组 id；null = 没有目标，"" = 未分组 */
+  const [dropGroup, setDropGroup] = useState<string | null>(null);
   const [configFiles, setConfigFiles] = useState<ConfigFileEntry[]>([]);
   const [activeFile, setActiveFile] = useState<string | null>(null);
   const [sup, setSup] = useState<SupervisorInfo | null>(null);
@@ -248,6 +254,22 @@ export default function App() {
     }
   }, [refresh]);
 
+  const restartSupervisor = useCallback(async (): Promise<void> => {
+    if (!window.confirm("重启 supervisor？它管的常驻命令会停掉，随后按配置自动恢复，期间短暂中断。")) return;
+    setSupBusy(true);
+    setError(null);
+    try {
+      const r = await window.cmddeck.restartSupervisor();
+      if (!r.restarted) setError(r.error ?? "重启 supervisor 失败");
+      // 连接状态由主进程轮询回推，断开→重连后 useEffect 会自己刷新列表，这里不硬刷
+      setSup(await window.cmddeck.supervisorInfo());
+    } catch (err) {
+      setError(errText(err));
+    } finally {
+      setSupBusy(false);
+    }
+  }, []);
+
   const act = useCallback(async (method: string, id: string): Promise<void> => {
     setBusy(id);
     setError(null);
@@ -287,6 +309,61 @@ export default function App() {
   /** 进程还在的实例「启动」要置灰：重复点只会撞上 supervisor 的守卫，纯属误导 */
   const startable = canStart(sel);
   const startTitle = startBlockedReason(sel);
+
+  // ===== 拖动换分组 =====
+
+  /** 拖动一行 = 移动它所在的整条命令（group 是命令级字段，多 profile 一起走） */
+  function beginDrag(e: ReactDragEvent<HTMLButtonElement>, commandId: string): void {
+    dragCommandRef.current = commandId;
+    setDragCommand(commandId);
+    e.dataTransfer.effectAllowed = "move";
+    // 不设 data，部分平台不会启动拖拽
+    e.dataTransfer.setData("text/plain", commandId);
+  }
+
+  function endDrag(): void {
+    dragCommandRef.current = null;
+    setDragCommand(null);
+    setDropGroup(null);
+  }
+
+  function overGroup(e: ReactDragEvent<HTMLDivElement>, groupId: string): void {
+    if (dragCommandRef.current === null) return;
+    // 不 preventDefault 浏览器就不允许 drop
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "move";
+    if (dropGroup !== groupId) setDropGroup(groupId);
+  }
+
+  function leaveGroup(e: ReactDragEvent<HTMLDivElement>): void {
+    // 子元素之间移动也会触发 dragleave；relatedTarget 还在容器里就不算真的离开
+    const next = e.relatedTarget;
+    if (next instanceof Node && e.currentTarget.contains(next)) return;
+    setDropGroup(null);
+  }
+
+  async function dropOnGroup(e: ReactDragEvent<HTMLDivElement>, groupId: string): Promise<void> {
+    e.preventDefault();
+    const commandId = dragCommandRef.current ?? e.dataTransfer.getData("text/plain");
+    endDrag();
+    await moveCommandToGroup(commandId, groupId === "" ? null : groupId);
+  }
+
+  /** 把命令挪到目标分组；目标组为 null 表示未分组 */
+  async function moveCommandToGroup(commandId: string, group: string | null): Promise<void> {
+    if (commandId === "") return;
+    const target = data.commands.find((c) => c.id === commandId);
+    if (target === undefined || (target.group ?? null) === group) return;
+    setError(null);
+    try {
+      await rpc.upsertCommand({ id: commandId, group }, data.mtime);
+      await refresh();
+      const label = group === null ? "未分组" : (data.groups.find((g) => g.id === group)?.name ?? group);
+      setFlash(`已移到「${label}」`);
+    } catch (err) {
+      setError(errText(err));
+    }
+  }
 
   function toggleGroup(gid: string): void {
     setCollapsed((prev) => {
@@ -443,6 +520,16 @@ export default function App() {
             {supBusy || sup?.starting === true ? "启动中…" : "启动 supervisor"}
           </button>
         )}
+        {status === "connected" && (
+          <button
+            className="btn sm"
+            disabled={supBusy}
+            onClick={() => { void restartSupervisor(); }}
+            title="停掉当前 supervisor 再拉起：让后端代码/配置彻底重载，期间受管命令会短暂中断"
+          >
+            {supBusy ? "处理中…" : "重启 supervisor"}
+          </button>
+        )}
         {status === "connected" && sup?.managedPid != null && (
           <button className="btn sm" disabled={supBusy} onClick={() => { void stopSupervisor(); }}>
             停止 supervisor
@@ -466,7 +553,13 @@ export default function App() {
         <aside className="sidebar">
           {tree.length === 0 && <p className="empty">没有命令。点右上「新建命令」或直接编辑 commands.yaml。</p>}
           {tree.map((section) => (
-            <div key={section.id === "" ? "__loose" : section.id} className="group">
+            <div
+              key={section.id === "" ? "__loose" : section.id}
+              className={`group ${dropGroup === section.id ? "drop-target" : ""}`}
+              onDragOver={(e) => { overGroup(e, section.id); }}
+              onDragLeave={leaveGroup}
+              onDrop={(e) => { void dropOnGroup(e, section.id); }}
+            >
               <div className="group-head">
                 <button className="twisty" onClick={() => { toggleGroup(section.id); }}>
                   {collapsed.has(section.id) ? "▸" : "▾"}
@@ -499,14 +592,17 @@ export default function App() {
                   return (
                     <button
                       key={iid}
-                      className={`row ${selected === iid ? "active" : ""}`}
+                      className={`row ${selected === iid ? "active" : ""} ${dragCommand === cmd.id ? "dragging" : ""}`}
+                      draggable
+                      onDragStart={(e) => { beginDrag(e, cmd.id); }}
+                      onDragEnd={endDrag}
                       onClick={() => { setSelected(iid); setEditing(undefined); }}
                       onContextMenu={(e) => {
                         // 右键直接复制命令：从列表拿命令比去详情页翻更快
                         e.preventDefault();
                         void copyCommand(cmd.cmd);
                       }}
-                      title={`${cmd.cmd}\n（右键复制命令）`}
+                      title={`${cmd.cmd}\n（右键复制命令 · 拖动可换分组）`}
                     >
                       <span className={`dot ${stateTone(st)}`} />
                       <span className="row-name">{cmd.name}</span>
@@ -525,7 +621,7 @@ export default function App() {
           {editing !== undefined ? (
             <CommandForm
               commandId={editing}
-              groups={data.groups.map((g) => g.id)}
+              groups={data.groups}
               configMtime={data.mtime}
               onSaved={() => { setEditing(undefined); void refresh(); }}
               onCancel={() => { setEditing(undefined); }}

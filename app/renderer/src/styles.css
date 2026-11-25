@@ -152,6 +152,13 @@ button.danger:hover:not(:disabled) { background: #2a1618; color: #f5b8b5; }
 .row:hover { background: var(--bg-row); }
 .row.active { background: var(--bg-row-active); border-color: #33405a; }
 
+/* 拖动换分组：源行变淡，目标组用 outline 高亮（不改变布局，避免拖动时抖动） */
+.row.dragging { opacity: .4; }
+.group.drop-target {
+  outline: 1px dashed var(--accent); outline-offset: 2px; border-radius: 8px;
+}
+.group.drop-target .group-name { color: var(--text); }
+
 .row-name { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .row-profile { grid-column: 2; font: 10.5px var(--mono); color: var(--text-faint); }
 .row-state { grid-column: 3; grid-row: 1; font-size: 10.5px; color: var(--text-faint); }

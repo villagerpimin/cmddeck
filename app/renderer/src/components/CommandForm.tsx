@@ -5,7 +5,8 @@ import { parsePastedCommand, previewCommand } from "../lib/parseCommand.ts";
 export interface CommandFormProps {
   /** null = 新建 */
   commandId: string | null;
-  groups: string[];
+  /** 可选分组：提交时写 id，界面上只显示名称 */
+  groups: Array<{ id: string; name: string }>;
   /** commands.list 拿到的配置 mtime，保存时带回去做冲突检测 */
   configMtime: number;
   onSaved: () => void;
@@ -263,7 +264,11 @@ export default function CommandForm({ commandId, groups, configMtime, onSaved, o
           <span>分组</span>
           <select value={group} onChange={(e) => { setGroup(e.target.value); }}>
             <option value="">（无）</option>
-            {groups.map((g) => <option key={g} value={g}>{g}</option>)}
+            {groups.map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}
+            {/* 命令引用了一个没在 groups 里声明的 id：保留原值，别一保存就被清空 */}
+            {group !== "" && !groups.some((g) => g.id === group) && (
+              <option value={group}>{group}（未在 groups 里声明）</option>
+            )}
           </select>
         </label>
         <label>
