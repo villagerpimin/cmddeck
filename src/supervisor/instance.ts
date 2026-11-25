@@ -122,13 +122,14 @@ export class Instance {
 
   /**
    * 启动实例（单飞）。
-   * 首行三条守卫的顺序不能动：停止互斥 → 已运行幂等 → 单飞。
+   * 首行三条守卫的顺序不能动：停止互斥 → 进程还在幂等 → 单飞。
+   * 幂等要覆盖 unhealthy：进程还在跑，健康检查没过也只是标注，不能再 spawn 一个。
    */
   async start(): Promise<StateSnapshot> {
     if (this.stopping) {
       throw new Error(`实例 ${this.cfg.id} 正在停止中，拒绝并发启动`);
     }
-    if (this.owned && this.rec.state === "running") {
+    if (this.owned && (this.rec.state === "running" || this.rec.state === "unhealthy")) {
       return this.state();
     }
     if (this.starting !== null) {

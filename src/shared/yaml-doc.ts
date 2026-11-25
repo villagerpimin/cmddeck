@@ -73,13 +73,69 @@ export function reorderCommands(doc: Document.Parsed, group: string | null, ids:
   reorderSeq(seq, ids, (item) => groupOf(item) === group);
 }
 
-/** 同上，针对 groups */
+/** 分组名称 → id 片段：ASCII 转小写，其余当分隔符；全中文会得到空串 */
+function slugifyGroupName(name: string): string {
+  return name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "");
+}
+
+/** 已被占用的分组 id：声明过的 groups 与命令里引用的 group 都算 */
+function takenGroupIds(doc: Document.Parsed): Set<string> {
+  const taken = new Set<string>();
+  const groups = doc.get(GROUPS);
+  if (isSeq(groups)) {
+    for (const item of groups.items) {
+      const id = isMap(item) ? item.get("id") : undefined;
+      if (typeof id === "string" && id !== "") taken.add(id);
+    }
+  }
+  const commands = doc.get(COMMANDS);
+  if (isSeq(commands)) {
+    for (const item of commands.items) {
+      const group = groupOf(item);
+      if (group !== null && group !== "") taken.add(group);
+    }
+  }
+  return taken;
+}
+
+/**
+ * 新分组的 id 由程序生成，界面上只让用户填名称。
+ * ASCII 名称取 slug（`Media Stack` → `media-stack`），拿不到可读片段就用 `group-N`；
+ * 与现有 id 冲突时递增序号，保证一定能落进配置。
+ */
+export function nextGroupId(doc: Document.Parsed, name: string): string {
+  const taken = takenGroupIds(doc);
+  const slug = slugifyGroupName(name);
+  if (slug !== "") {
+    if (!taken.has(slug)) return slug;
+    for (let n = 2; ; n += 1) {
+      const candidate = `${slug}-${n}`;
+      if (!taken.has(candidate)) return candidate;
+    }
+  }
+  for (let n = 1; ; n += 1) {
+    const candidate = `group-${n}`;
+    if (!taken.has(candidate)) return candidate;
+  }
+}
+
+/**
+ * 针对 groups 的 upsert：带 id 是改写已有分组，不带 id 就是新建、由程序生成 id。
+ * 只写 input 里出现过的键，注释与未知字段都留在原地。
+ */
 export function upsertGroup(doc: Document.Parsed, input: Record<string, unknown>): void {
-  const id = requireId(input, "group");
   const seq = ensureSeq(doc, GROUPS);
+  const explicitId = typeof input.id === "string" && input.id !== "" ? input.id : null;
+  const name = typeof input.name === "string" ? input.name : "";
+  if (explicitId === null && name.trim() === "") throw new ConfigError("新建分组缺少 name");
+  const id = explicitId ?? nextGroupId(doc, name);
   const idx = indexOfId(seq, id);
   if (idx === -1) {
-    seq.add(doc.createNode(pruneUndefined(input)));
+    seq.add(doc.createNode(pruneUndefined({ ...input, id })));
     return;
   }
   writeFields(doc, [GROUPS, idx], input);

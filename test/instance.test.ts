@@ -245,6 +245,22 @@ test("unhealthy 只标注，不触发重启（restarts 不增长）", async () =
   await inst.stop();
 });
 
+test("unhealthy 时再 start 不会起第二个进程", async () => {
+  const inst = mk(
+    { cmd: "sleep 30", health: { type: "process", intervalMs: 10, timeoutMs: 50, failures: 1 } as any },
+    { checkHealth: async () => ({ healthy: false, detail: "端口不通" }) },
+  );
+  const first = await inst.start();
+  await waitFor(() => inst.state().state === "unhealthy", 5000);
+
+  // 进程还活着，start 必须走幂等分支，而不是再 spawn 一个
+  const again = await inst.start();
+  assert.equal(again.state, "unhealthy");
+  assert.equal(again.pid, first.pid);
+  assert.equal(pgrepGroup(first.pid!).length, 1);
+  await inst.stop();
+});
+
 test("stop 之后健康检查定时器停止（不再调用 checkHealth）", async () => {
   let calls = 0;
   const inst = mk(

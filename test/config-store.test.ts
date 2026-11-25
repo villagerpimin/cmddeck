@@ -212,3 +212,21 @@ test("坏配置：修好文件后 reload() 能恢复（watcher 走的也是这�
     store.close();
   }
 });
+
+test("upsertGroup 只给 name：id 由程序生成，重新加载后仍在", async () => {
+  const { path, store } = await setup();
+  const config = await store.upsertGroup({ name: "生产环境" });
+  const added = config.groups.find((g) => g.name === "生产环境");
+  assert.notEqual(added, undefined);
+  assert.match(added!.id, /^group-\d+$/);
+
+  // 另起一个 store 读同一份文件：id 必须已经落盘，且能通过 schema 校验
+  const reloaded = new ConfigStore({ configPath: path, watch: false });
+  try {
+    const again = await reloaded.load();
+    assert.ok(again.groups.some((g) => g.id === added!.id && g.name === "生产环境"));
+  } finally {
+    reloaded.close();
+    store.close();
+  }
+});

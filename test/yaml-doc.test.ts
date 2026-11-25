@@ -147,6 +147,36 @@ test("group 的 upsert 与 delete", () => {
   assert.match(doc.toString(), /# 分组注释也要留住/);
 });
 
+test("新建分组只给 name：id 由程序生成并避开已占用的", () => {
+  const doc = sampleDoc();
+
+  // 中文名拿不到 ASCII 片段 → group-N
+  upsertGroup(doc, { name: "生产环境" });
+  const added = dump(doc).groups.at(-1);
+  assert.equal(added.name, "生产环境");
+  assert.match(added.id, /^group-\d+$/);
+
+  // ASCII 名称取 slug 当 id
+  upsertGroup(doc, { name: "Media Stack" });
+  assert.equal(dump(doc).groups.at(-1).id, "media-stack");
+
+  // 同名再建：递增序号，不覆盖上一条
+  upsertGroup(doc, { name: "Media Stack" });
+  assert.equal(dump(doc).groups.at(-1).id, "media-stack-2");
+  assert.equal(dump(doc).groups.filter((g: any) => g.id === "media-stack").length, 1);
+
+  // 命令里引用的 group 也算占用，新分组不能撞上
+  assert.ok(dump(doc).commands.some((c: any) => c.group === "tunnel"));
+  upsertGroup(doc, { name: "tunnel" });
+  assert.equal(dump(doc).groups.at(-1).id, "tunnel-2");
+});
+
+test("新建分组没有 name 时直接报错", () => {
+  const doc = sampleDoc();
+  assert.throws(() => upsertGroup(doc, {}), /name/);
+  assert.throws(() => upsertGroup(doc, { name: "   " }), /name/);
+});
+
 test("writeDocFile 的 mtime 冲突抛 ConflictError 且不覆盖磁盘", async () => {
   const dir = await mkTmpDir();
   const path = join(dir, "commands.yaml");

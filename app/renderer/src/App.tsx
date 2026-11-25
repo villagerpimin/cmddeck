@@ -7,7 +7,8 @@ import FileEditor from "./components/FileEditor.tsx";
 import Notes from "./components/Notes.tsx";
 import SearchPalette from "./components/SearchPalette.tsx";
 import { usePrompt } from "./components/PromptDialog.tsx";
-import { validateGroupId, validateGroupName, validateNewConfigPath } from "./lib/input-rules.ts";
+import { validateGroupName, validateNewGroupName, validateNewConfigPath } from "./lib/input-rules.ts";
+import { canStart, startBlockedReason } from "./lib/instance-actions.ts";
 
 type ConnStatus = "connected" | "disconnected";
 type Tab = "overview" | "config" | "notes" | "log";
@@ -283,6 +284,9 @@ export default function App() {
 
   const sel = selected !== null ? instances[selected] : undefined;
   const busyOrIdle = busy !== null;
+  /** 进程还在的实例「启动」要置灰：重复点只会撞上 supervisor 的守卫，纯属误导 */
+  const startable = canStart(sel);
+  const startTitle = startBlockedReason(sel);
 
   function toggleGroup(gid: string): void {
     setCollapsed((prev) => {
@@ -310,24 +314,19 @@ export default function App() {
   // ===== 分组 CRUD =====
 
   async function createGroup(): Promise<void> {
-    const id = await prompt({
-      title: "新建分组",
-      label: "分组 id",
-      hint: "字母开头，可含数字、下划线、短横线",
-      placeholder: "例如 api",
-      validate: validateGroupId,
-    });
-    if (id === null) return;
+    // 侧栏里已经显示的分组名都算占用（含命令引用了但没在 groups 里声明的）
+    const takenNames = tree.filter((s) => s.isGroup).map((s) => s.name);
     const name = await prompt({
       title: "新建分组",
-      label: "显示名",
-      hint: `分组 id：${id}`,
-      defaultValue: id,
-      validate: validateGroupName,
+      label: "分组名称",
+      hint: "分组 id 由程序生成，不用手填",
+      placeholder: "例如 生产环境",
+      validate: (value) => validateNewGroupName(value, takenNames),
     });
     if (name === null) return;
     try {
-      await rpc.upsertGroup({ id, name }, data.mtime);
+      // 只传 name：id 由 supervisor 按名称生成并保证不与现有分组冲突
+      await rpc.upsertGroup({ name }, data.mtime);
       setGroupMenu(null);
       await refresh();
       setFlash(`已创建分组 ${name}`);
@@ -538,7 +537,14 @@ export default function App() {
               <div className="head">
                 <h1>{command?.name ?? commandId}</h1>
                 <div className="actions">
-                  <button className="primary" disabled={busyOrIdle} onClick={() => void act("instances.start", selected)}>启动</button>
+                  <button
+                    className="primary"
+                    disabled={busyOrIdle || !startable}
+                    title={startTitle}
+                    onClick={() => void act("instances.start", selected)}
+                  >
+                    启动
+                  </button>
                   <button disabled={busyOrIdle} onClick={() => void act("instances.restart", selected)}>重启</button>
                   <button disabled={busyOrIdle} onClick={() => void act("instances.stop", selected)}>停止</button>
                   <span className="sep" />
