@@ -6,6 +6,8 @@ import CommandForm from "./components/CommandForm.tsx";
 import FileEditor from "./components/FileEditor.tsx";
 import Notes from "./components/Notes.tsx";
 import SearchPalette from "./components/SearchPalette.tsx";
+import { usePrompt } from "./components/PromptDialog.tsx";
+import { validateGroupId, validateGroupName, validateNewConfigPath } from "./lib/input-rules.ts";
 
 type ConnStatus = "connected" | "disconnected";
 type Tab = "overview" | "config" | "notes" | "log";
@@ -84,6 +86,8 @@ export default function App() {
   const [supBusy, setSupBusy] = useState(false);
   /** 一次性提示（复制成功等），2 秒后自动消失 */
   const [flash, setFlash] = useState<string | null>(null);
+  /** 输入对话框：window.prompt 在 Electron 里会抛错，统一走这个 */
+  const [prompt, promptDialog] = usePrompt();
 
   const refresh = useCallback(async (): Promise<void> => {
     try {
@@ -154,10 +158,13 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const off = window.cmddeck.onFocusSearch(() => { setPaletteOpen(true); });
+    /** 模态输入框开着时不叠搜索面板：dialog 在 top layer，面板会被压在下面看不见 */
+    const modalOpen = (): boolean => document.querySelector("dialog[open]") !== null;
+    const off = window.cmddeck.onFocusSearch(() => { if (!modalOpen()) setPaletteOpen(true); });
     const onKey = (e: KeyboardEvent): void => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
+        if (modalOpen()) return;
         setPaletteOpen((v) => !v);
       }
     };
@@ -196,15 +203,17 @@ export default function App() {
   }, [tab, reloadFiles, data.mtime]);
 
   /** 写回命令级 configFiles：只带 id + configFiles，其他字段由 writeFields 原样保留 */
-  const saveConfigFiles = useCallback(async (next: Array<{ path: string; note: string | null }>): Promise<void> => {
-    if (commandId === null) return;
+  const saveConfigFiles = useCallback(async (next: Array<{ path: string; note: string | null }>): Promise<boolean> => {
+    if (commandId === null) return false;
     setError(null);
     try {
       await rpc.upsertCommand({ id: commandId, configFiles: next }, data.mtime);
       await refresh();
       await reloadFiles();
+      return true;
     } catch (err) {
       setError(errText(err));
+      return false;
     }
   }, [commandId, data.mtime, refresh, reloadFiles]);
 
@@ -301,23 +310,43 @@ export default function App() {
   // ===== 分组 CRUD =====
 
   async function createGroup(): Promise<void> {
-    const id = window.prompt("新分组 id（字母/数字/短横线）：");
-    if (id === null || id.trim() === "") return;
-    const name = window.prompt("分组显示名：", id.trim()) ?? id.trim();
+    const id = await prompt({
+      title: "新建分组",
+      label: "分组 id",
+      hint: "字母开头，可含数字、下划线、短横线",
+      placeholder: "例如 api",
+      validate: validateGroupId,
+    });
+    if (id === null) return;
+    const name = await prompt({
+      title: "新建分组",
+      label: "显示名",
+      hint: `分组 id：${id}`,
+      defaultValue: id,
+      validate: validateGroupName,
+    });
+    if (name === null) return;
     try {
-      await rpc.upsertGroup({ id: id.trim(), name }, data.mtime);
+      await rpc.upsertGroup({ id, name }, data.mtime);
       setGroupMenu(null);
       await refresh();
+      setFlash(`已创建分组 ${name}`);
     } catch (err) {
       setError(errText(err));
     }
   }
 
   async function renameGroup(id: string, current: string): Promise<void> {
-    const name = window.prompt("新的显示名：", current);
-    if (name === null || name.trim() === "") return;
+    const name = await prompt({
+      title: "重命名分组",
+      label: "新的显示名",
+      hint: `分组 id：${id}`,
+      defaultValue: current,
+      validate: validateGroupName,
+    });
+    if (name === null) return;
     try {
-      await rpc.upsertGroup({ id, name: name.trim() }, data.mtime);
+      await rpc.upsertGroup({ id, name }, data.mtime);
       setGroupMenu(null);
       await refresh();
     } catch (err) {
@@ -339,11 +368,19 @@ export default function App() {
   // ===== 配置文件 =====
 
   async function addConfigFile(): Promise<void> {
-    const path = window.prompt("配置文件路径（相对 cwd、绝对路径或 ~/x 都行）：");
-    if (path === null || path.trim() === "") return;
-    const existing = configFiles.filter((f) => f.from === "command").map((f) => ({ path: f.path, note: f.note }));
-    await saveConfigFiles([...existing, { path: path.trim(), note: null }]);
-    setFlash("已添加配置文件");
+    const existing = configFiles
+      .filter((f) => f.from === "command")
+      .map((f) => ({ path: f.path, note: f.note }));
+    const path = await prompt({
+      title: "添加配置文件",
+      label: "配置文件路径",
+      hint: "相对 cwd、绝对路径或 ~/x 都行",
+      placeholder: "例如 config/app.yaml",
+      validate: (value) => validateNewConfigPath(value, existing.map((f) => f.path)),
+    });
+    if (path === null) return;
+    const saved = await saveConfigFiles([...existing, { path, note: null }]);
+    if (saved) setFlash("已添加配置文件");
   }
 
   async function removeConfigFile(path: string): Promise<void> {
@@ -635,6 +672,8 @@ export default function App() {
           onClose={() => { setPaletteOpen(false); }}
         />
       )}
+
+      {promptDialog}
     </div>
   );
 }

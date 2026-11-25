@@ -381,6 +381,48 @@ button.danger:hover:not(:disabled) { background: #2a1618; color: #f5b8b5; }
 .palette-label { font-weight: 500; }
 .palette-hint { margin-left: auto; font: 11px var(--mono); color: var(--text-faint); }
 
+/* ===== 输入对话框（替代 Electron 里不可用的 window.prompt） ===== */
+.prompt-dialog {
+  width: min(420px, 88vw);
+  padding: 0;
+  border: 1px solid var(--line-strong); border-radius: 12px;
+  background: var(--bg-panel); color: var(--text);
+  box-shadow: 0 20px 56px rgba(0, 0, 0, .6);
+}
+/* 只在打开时铺成纵向布局：无条件设 display 会盖掉关闭态 */
+.prompt-dialog[open] { display: flex; flex-direction: column; }
+.prompt-dialog:modal { overscroll-behavior: contain; }
+.prompt-dialog::backdrop {
+  background: rgba(5, 7, 11, .6);
+  backdrop-filter: blur(2px);
+  /* ::backdrop 默认不是滚动容器，不写会忽略 overscroll-behavior */
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+.prompt-form { display: flex; flex-direction: column; gap: 10px; padding: 18px; }
+.prompt-title { margin: 0; font-size: 13.5px; font-weight: 600; letter-spacing: .2px; }
+.prompt-hint { margin: 0; font: 11.5px/1.5 var(--mono); color: var(--text-faint); }
+.prompt-field { display: flex; flex-direction: column; gap: 6px; }
+.prompt-label { font-size: 11.5px; color: var(--text-dim); }
+.prompt-input {
+  width: 100%; height: 32px; padding: 0 10px;
+  border: 1px solid var(--line-strong); border-radius: 7px;
+  background: var(--bg); color: var(--text);
+  font: 13px var(--mono); outline: none;
+  transition: border-color .12s ease, box-shadow .12s ease;
+}
+.prompt-input::placeholder { color: var(--text-faint); }
+.prompt-input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(74, 158, 255, .18); }
+.prompt-input[aria-invalid="true"] { border-color: #6b3a3e; }
+/* 报错固定占位：出现时不推动下面的按钮 */
+.prompt-error {
+  margin: 0; min-height: 15px;
+  font-size: 11.5px; color: #f0a8a5;
+  visibility: hidden;
+}
+.prompt-error.show { visibility: visible; }
+.prompt-actions { display: flex; justify-content: flex-end; gap: 8px; }
+
 /* ===== 配置页子 tab ===== */
 .subtabs { display: flex; gap: 4px; flex-wrap: wrap; flex: none; }
 .subtab {
