@@ -468,7 +468,7 @@ button.danger:hover:not(:disabled) { background: #2a1618; color: #f5b8b5; }
 .cfg-actions { display: flex; gap: 6px; flex: none; }
 
 /* ===== 分组操作 ===== */
-.group-menu { display: flex; gap: 6px; padding: 6px 4px 8px; }
+.group-menu { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 4px 8px; }
 .group-add { margin-top: 6px; width: 100%; justify-content: flex-start; }
 
 /* ===== 顶部一次性提示 ===== */

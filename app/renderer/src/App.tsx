@@ -396,7 +396,6 @@ export default function App() {
     const name = await prompt({
       title: "新建分组",
       label: "分组名称",
-      hint: "分组 id 由程序生成，不用手填",
       placeholder: "例如 生产环境",
       validate: (value) => validateNewGroupName(value, takenNames),
     });
@@ -410,6 +409,17 @@ export default function App() {
     } catch (err) {
       setError(errText(err));
     }
+  }
+
+  /** 整组启动 / 停止：菜单点完就收起，错误走顶部错误条 */
+  function startGroup(id: string): void {
+    setGroupMenu(null);
+    void rpc.startGroup(id).then(refresh).catch((e: unknown) => { setError(errText(e)); });
+  }
+
+  function stopGroup(id: string): void {
+    setGroupMenu(null);
+    void rpc.stopGroup(id).then(refresh).catch((e: unknown) => { setError(errText(e)); });
   }
 
   async function renameGroup(id: string, current: string): Promise<void> {
@@ -566,21 +576,19 @@ export default function App() {
                 </button>
                 <span className="group-name">{section.name}</span>
                 {section.isGroup && (
-                  <>
-                    <button className="mini" title="启动整组" onClick={() => { void rpc.startGroup(section.id).then(refresh).catch((e: unknown) => { setError(errText(e)); }); }}>起</button>
-                    <button className="mini" title="停止整组" onClick={() => { void rpc.stopGroup(section.id).then(refresh).catch((e: unknown) => { setError(errText(e)); }); }}>停</button>
-                    <button
-                      className="mini"
-                      title="分组操作"
-                      onClick={() => { setGroupMenu((prev) => (prev === section.id ? null : section.id)); }}
-                    >
-                      ⋯
-                    </button>
-                  </>
+                  <button
+                    className="mini"
+                    title="分组操作"
+                    onClick={() => { setGroupMenu((prev) => (prev === section.id ? null : section.id)); }}
+                  >
+                    ⋯
+                  </button>
                 )}
               </div>
               {groupMenu === section.id && section.isGroup && (
                 <div className="group-menu">
+                  <button className="btn sm" onClick={() => { void startGroup(section.id); }}>启动</button>
+                  <button className="btn sm" onClick={() => { void stopGroup(section.id); }}>停止</button>
                   <button className="btn sm" onClick={() => { void renameGroup(section.id, section.name); }}>重命名</button>
                   <button className="btn sm danger" onClick={() => { void deleteGroup(section.id); }}>删除分组</button>
                 </div>
