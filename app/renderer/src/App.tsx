@@ -3,13 +3,17 @@ import type { DragEvent as ReactDragEvent } from "react";
 import type { CommandInfo, ConfigFileEntry, InstanceStatus, SupervisorInfo } from "./types.ts";
 import type { CommandsListResult } from "./lib/api.ts";
 import { errText, rpc } from "./lib/api.ts";
+import ContextMenu from "./components/ContextMenu.tsx";
 import CommandForm from "./components/CommandForm.tsx";
 import FileEditor from "./components/FileEditor.tsx";
 import Notes from "./components/Notes.tsx";
 import SearchPalette from "./components/SearchPalette.tsx";
 import { usePrompt } from "./components/PromptDialog.tsx";
-import { validateGroupName, validateNewGroupName, validateNewConfigPath } from "./lib/input-rules.ts";
+import { buildDuplicateCommand } from "./lib/duplicate-command.ts";
+import { validateCommandName, validateGroupName, validateNewGroupName, validateNewConfigPath } from "./lib/input-rules.ts";
 import { canStart, startBlockedReason } from "./lib/instance-actions.ts";
+import { formatBytes } from "./lib/format.ts";
+import { instanceLabel, showProfile } from "./lib/instance-label.ts";
 
 type ConnStatus = "connected" | "disconnected";
 type Tab = "overview" | "config" | "notes" | "log";
@@ -93,6 +97,8 @@ export default function App() {
   const [supBusy, setSupBusy] = useState(false);
   /** 一次性提示（复制成功等），2 秒后自动消失 */
   const [flash, setFlash] = useState<string | null>(null);
+  /** 左侧列表的右键菜单：视口坐标 + 目标命令 id */
+  const [rowMenu, setRowMenu] = useState<{ x: number; y: number; commandId: string } | null>(null);
   /** 输入对话框：window.prompt 在 Electron 里会抛错，统一走这个 */
   const [prompt, promptDialog] = usePrompt();
 
@@ -138,6 +144,16 @@ export default function App() {
           const cur = prev[id];
           if (cur === undefined) return prev;
           return { ...prev, [id]: { ...cur, health: { healthy: e.healthy === true, detail: typeof e.detail === "string" ? e.detail : undefined } } };
+        });
+      }
+      if (e.type === "metrics" && typeof e.instanceId === "string") {
+        // 内存是独立采样事件：只有读数变化时后端才会发，直接覆盖即可
+        const id = e.instanceId;
+        const bytes = typeof e.memBytes === "number" ? e.memBytes : null;
+        setInstances((prev) => {
+          const cur = prev[id];
+          if (cur === undefined) return prev;
+          return { ...prev, [id]: { ...cur, memBytes: bytes } };
         });
       }
     });
@@ -190,6 +206,21 @@ export default function App() {
   const command = useMemo(
     () => (commandId === null ? undefined : data.commands.find((c) => c.id === commandId)),
     [commandId, data.commands],
+  );
+
+  /**
+   * 单 profile 且名为 default 时不显示 profile：配置文件通常已经写进 cmd 里。
+   * 多 profile 与单条自定义 profile（profiles: worker）仍然显示，否则分不清是哪一份参数。
+   */
+  const selectedProfileId = selected === null ? null : (selected.split("/")[1] ?? null);
+  /** 概览里的实例展示：跟侧栏同一套规则，省掉无意义的 /default */
+  const instanceDisplay =
+    selected === null ? "—" : instanceLabel(commandId ?? selected, selectedProfileId, command?.profiles ?? []);
+
+  /** 右键菜单指向的命令；菜单开着时名称可能被改名，跟着 data 走 */
+  const menuCommand = useMemo(
+    () => (rowMenu === null ? undefined : data.commands.find((c) => c.id === rowMenu.commandId)),
+    [rowMenu, data.commands],
   );
 
   /** 配置 tab 的数据：profile.files（只读）+ 命令级 configFiles（带备注、可增删） */
@@ -388,6 +419,61 @@ export default function App() {
     }
   }
 
+  // ===== 列表右键：复制 / 重命名 =====
+
+  /**
+   * 复制一条命令的配置：YAML 里的原始字段整份带过去，只换 id 与显示名。
+   * 复制完不调 instances.start —— 新命令落成 stopped，跑不跑由用户决定。
+   */
+  async function duplicateCommand(id: string): Promise<void> {
+    setError(null);
+    try {
+      const r = await rpc.getCommand(id);
+      if (r.command === null) throw new Error(`找不到命令 ${id}`);
+      const payload = buildDuplicateCommand(
+        r.command,
+        data.commands.map((c) => c.id),
+        data.commands.map((c) => c.name),
+      );
+      // 先过后端校验：分组、dependsOn 这类引用问题在写盘前就拦住
+      const check = await rpc.validate(payload);
+      if (!check.ok) {
+        setError(check.errors.join("\n"));
+        return;
+      }
+      await rpc.upsertCommand(payload, data.mtime);
+      await refresh();
+      // profiles 为空时后端会补 default，这里跟着算实例 id
+      const profiles = Array.isArray(payload.profiles) ? payload.profiles : [];
+      const first = profiles.length > 0 ? String((profiles[0] as { id?: unknown }).id ?? "default") : "default";
+      setSelected(`${String(payload.id)}/${first}`);
+      setEditing(undefined);
+      setFlash(`已复制为「${String(payload.name)}」，未启动`);
+    } catch (err) {
+      setError(errText(err));
+    }
+  }
+
+  /** 重命名 = 只改显示名；id 不动，运行中的实例不受影响 */
+  async function renameCommand(id: string, currentName: string): Promise<void> {
+    const name = await prompt({
+      title: "重命名任务",
+      label: "新的显示名",
+      hint: `命令 id：${id}（id 不变）`,
+      defaultValue: currentName,
+      validate: validateCommandName,
+    });
+    if (name === null) return;
+    setError(null);
+    try {
+      await rpc.upsertCommand({ id, name }, data.mtime);
+      await refresh();
+      setFlash(`已重命名为「${name}」`);
+    } catch (err) {
+      setError(errText(err));
+    }
+  }
+
   // ===== 分组 CRUD =====
 
   async function createGroup(): Promise<void> {
@@ -453,10 +539,34 @@ export default function App() {
 
   // ===== 配置文件 =====
 
+  /** 命令级 configFiles；后端已把相对路径解析成绝对路径，可直接用于去重 */
+  function commandConfigFileEntries(): Array<{ path: string; note: string | null }> {
+    return configFiles.filter((f) => f.from === "command").map((f) => ({ path: f.path, note: f.note }));
+  }
+
+  /** 从 Finder 选配置文件：存绝对路径，之后改 cwd 也不会让这条登记失效 */
   async function addConfigFile(): Promise<void> {
-    const existing = configFiles
-      .filter((f) => f.from === "command")
-      .map((f) => ({ path: f.path, note: f.note }));
+    let picked: string | null;
+    try {
+      picked = await window.cmddeck.pickFile({ title: "选择配置文件", defaultPath: command?.cwd });
+    } catch (err) {
+      setError(errText(err));
+      return;
+    }
+    if (picked === null) return;
+    const existing = commandConfigFileEntries();
+    const problem = validateNewConfigPath(picked, existing.map((f) => f.path));
+    if (problem !== null) {
+      setError(problem);
+      return;
+    }
+    const saved = await saveConfigFiles([...existing, { path: picked, note: null }]);
+    if (saved) setFlash("已添加配置文件");
+  }
+
+  /** 手动输入路径：文件还没建出来时 Finder 选不到，留这条后路 */
+  async function addConfigFileManually(): Promise<void> {
+    const existing = commandConfigFileEntries();
     const path = await prompt({
       title: "添加配置文件",
       label: "配置文件路径",
@@ -471,9 +581,7 @@ export default function App() {
 
   async function removeConfigFile(path: string): Promise<void> {
     if (!window.confirm(`把 ${path} 从这条命令的配置文件列表里移除？（只是取消登记，不动磁盘文件）`)) return;
-    const existing = configFiles
-      .filter((f) => f.from === "command" && f.path !== path)
-      .map((f) => ({ path: f.path, note: f.note }));
+    const existing = commandConfigFileEntries().filter((f) => f.path !== path);
     await saveConfigFiles(existing);
     setActiveFile((prev) => (prev === path ? null : prev));
   }
@@ -481,9 +589,7 @@ export default function App() {
   async function saveFileNote(path: string, note: string): Promise<void> {
     const current = configFiles.find((f) => f.path === path);
     if (current === undefined || current.note === note) return;
-    const next = configFiles
-      .filter((f) => f.from === "command")
-      .map((f) => ({ path: f.path, note: f.path === path ? note : f.note }));
+    const next = commandConfigFileEntries().map((f) => (f.path === path ? { path: f.path, note } : f));
     await saveConfigFiles(next);
   }
 
@@ -499,15 +605,6 @@ export default function App() {
       setFlash("日志已清空");
     } catch (err) {
       setError(errText(err));
-    }
-  }
-
-  async function copyCommand(text: string): Promise<void> {
-    try {
-      await navigator.clipboard.writeText(text);
-      setFlash("命令已复制");
-    } catch (err) {
-      setError(`复制失败：${errText(err)}`);
     }
   }
 
@@ -606,16 +703,23 @@ export default function App() {
                       onDragEnd={endDrag}
                       onClick={() => { setSelected(iid); setEditing(undefined); }}
                       onContextMenu={(e) => {
-                        // 右键直接复制命令：从列表拿命令比去详情页翻更快
+                        // 右键开菜单：复制命令配置、重命名；顺带收起「⋯」分组菜单，免得两个浮层叠着
                         e.preventDefault();
-                        void copyCommand(cmd.cmd);
+                        setGroupMenu(null);
+                        setRowMenu({ x: e.clientX, y: e.clientY, commandId: cmd.id });
                       }}
-                      title={`${cmd.cmd}\n（右键复制命令 · 拖动可换分组）`}
+                      title={`${cmd.cmd}\n（右键打开菜单 · 拖动可换分组）`}
                     >
                       <span className={`dot ${stateTone(st)}`} />
                       <span className="row-name">{cmd.name}</span>
-                      <span className="row-profile">{profile}</span>
+                      {/* 单 profile 且名为 default 的命令不显示 profile 名：那个后缀只是噪声 */}
+                      {showProfile(cmd.profiles) && <span className="row-profile">{profile}</span>}
                       <span className="row-state">{stateLabel(st)}</span>
+                      {st?.memBytes != null && (
+                        <span className="row-mem" title={`进程组 RSS 合计（含子进程）：${st.memBytes} 字节`}>
+                          {formatBytes(st.memBytes)}
+                        </span>
+                      )}
                     </button>
                   );
                 }),
@@ -652,7 +756,6 @@ export default function App() {
                   <button disabled={busyOrIdle} onClick={() => void act("instances.restart", selected)}>重启</button>
                   <button disabled={busyOrIdle} onClick={() => void act("instances.stop", selected)}>停止</button>
                   <span className="sep" />
-                  <button className="ghost" onClick={() => { if (command !== undefined) void copyCommand(command.cmd); }}>复制命令</button>
                   <button className="ghost" onClick={() => { setEditing(commandId); }}>编辑命令</button>
                   <button className="danger" onClick={() => { if (commandId !== null) void removeCommand(commandId); }}>删除</button>
                 </div>
@@ -669,11 +772,13 @@ export default function App() {
               {tab === "overview" && (
                 <div className="pane">
                   <dl className="facts">
-                    <dt>实例</dt><dd>{selected}</dd>
+                    <dt>实例</dt><dd>{instanceDisplay}</dd>
                     <dt>状态</dt><dd>{stateLabel(sel)}</dd>
                     <dt>期望</dt><dd>{sel?.desiredState ?? "—"}</dd>
                     <dt>pid / pgid</dt><dd>{sel?.pid ?? "—"} / {sel?.pgid ?? "—"}</dd>
                     <dt>运行时长</dt><dd>{uptime(sel?.startedAt ?? null)}</dd>
+                    <dt>内存</dt>
+                    <dd title="进程组 RSS 合计（含 shell 下挂的子进程）">{formatBytes(sel?.memBytes)}</dd>
                     <dt>重启次数</dt><dd>{sel?.restarts ?? 0}</dd>
                     <dt>退出码</dt><dd>{sel?.exitCode ?? "—"}</dd>
                     <dt>健康</dt>
@@ -687,7 +792,7 @@ export default function App() {
                 <div className="pane fill">
                   {configFiles.length === 0 ? (
                     <p className="empty">
-                      还没有配置文件。点下面「添加配置文件」指定一个路径，
+                      还没有配置文件。点下面「添加配置文件」从 Finder 选一个，
                       或者在这条命令的 <code>profiles[].files</code> 里登记。
                     </p>
                   ) : (
@@ -730,7 +835,20 @@ export default function App() {
                     </div>
                   )}
                   <div className="cfg-actions">
-                    <button className="btn sm" onClick={() => { void addConfigFile(); }}>+ 添加配置文件</button>
+                    <button
+                      className="btn sm"
+                      title="调起 Finder 选文件，存绝对路径"
+                      onClick={() => { void addConfigFile(); }}
+                    >
+                      + 添加配置文件
+                    </button>
+                    <button
+                      className="btn sm ghost"
+                      title="文件还没创建时用这条：直接输入相对 cwd、绝对路径或 ~/x"
+                      onClick={() => { void addConfigFileManually(); }}
+                    >
+                      手动输入
+                    </button>
                   </div>
                   {activeFile !== null ? (
                     <FileEditor
@@ -780,6 +898,19 @@ export default function App() {
           commands={data.commands}
           onSelect={(iid) => { setSelected(iid); setEditing(undefined); setPaletteOpen(false); }}
           onClose={() => { setPaletteOpen(false); }}
+        />
+      )}
+
+      {rowMenu !== null && (
+        <ContextMenu
+          x={rowMenu.x}
+          y={rowMenu.y}
+          title={menuCommand?.name ?? rowMenu.commandId}
+          onClose={() => { setRowMenu(null); }}
+          items={[
+            { label: "复制命令", onSelect: () => { void duplicateCommand(rowMenu.commandId); } },
+            { label: "重命名", onSelect: () => { void renameCommand(rowMenu.commandId, menuCommand?.name ?? rowMenu.commandId); } },
+          ]}
         />
       )}
 

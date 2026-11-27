@@ -29,3 +29,11 @@ export function validateNewConfigPath(value: string, taken: readonly string[]): 
   if (base !== null) return base;
   return taken.includes(value.trim()) ? "这个路径已经登记过了" : null;
 }
+
+/** 命令显示名：非空；换行会把侧栏排版撑坏，一起挡掉 */
+export function validateCommandName(value: string): string | null {
+  const name = value.trim();
+  if (name === "") return "显示名不能为空";
+  if (/[\n\r\0]/.test(name)) return "显示名里不能有换行符";
+  return null;
+}

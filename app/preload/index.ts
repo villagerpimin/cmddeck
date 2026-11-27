@@ -1,5 +1,11 @@
 import { contextBridge, ipcRenderer } from "electron";
 
+/** 系统选择框参数：defaultPath 支持 `~`；相对路径会被忽略 */
+export interface PickOptions {
+  title?: string;
+  defaultPath?: string;
+}
+
 /** renderer 能看到的全部能力；没有直接暴露 ipcRenderer */
 const api = {
   /** 调 supervisor 的 JSON-RPC 方法（经主进程转发） */
@@ -62,6 +68,14 @@ const api = {
    */
   restartSupervisor: (): Promise<{ restarted: boolean; error: string | null }> =>
     ipcRenderer.invoke("cmddeck:supervisor-restart") as Promise<{ restarted: boolean; error: string | null }>,
+
+  /** 调起 Finder 选文件；返回绝对路径，取消返回 null */
+  pickFile: (options?: PickOptions): Promise<string | null> =>
+    ipcRenderer.invoke("cmddeck:pick-file", options) as Promise<string | null>,
+
+  /** 调起 Finder 选文件夹；返回绝对路径，取消返回 null */
+  pickDirectory: (options?: PickOptions): Promise<string | null> =>
+    ipcRenderer.invoke("cmddeck:pick-directory", options) as Promise<string | null>,
 };
 
 contextBridge.exposeInMainWorld("cmddeck", api);

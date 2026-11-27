@@ -18,6 +18,8 @@ export interface InstanceStatus {
   restarts: number;
   lastError: string | null;
   health?: HealthInfo | null;
+  /** 进程组 RSS 合计（字节）；没有进程或还没采到时为 null */
+  memBytes?: number | null;
 }
 
 export interface CommandInfo {
@@ -26,7 +28,7 @@ export interface CommandInfo {
   profiles: string[];
   group: string | null;
   io: "pty" | "pipe";
-  /** 模板原文（{var} 不展开），左侧列表「复制命令」用 */
+  /** 模板原文（{var} 不展开），左侧列表悬停提示用 */
   cmd: string;
   cwd: string;
 }
@@ -49,7 +51,8 @@ export interface LogEvent {
 export type SupervisorEvent =
   | { type: "state"; instanceId: string; seq: number; [k: string]: unknown }
   | ({ seq: number } & LogEvent)
-  | { type: "health"; instanceId: string; healthy: boolean; detail?: string; seq: number };
+  | { type: "health"; instanceId: string; healthy: boolean; detail?: string; seq: number }
+  | { type: "metrics"; instanceId: string; memBytes: number | null; seq: number };
 
 /** supervisor 进程状态：连接态 + 是否本次界面拉起（决定能不能「停止」） */
 export interface SupervisorInfo {
@@ -59,6 +62,11 @@ export interface SupervisorInfo {
   error: string | null;
   lastExitCode: number | null;
   logFile: string | null;
+}
+/** 系统选择框参数：defaultPath 支持 `~`，相对路径会被忽略 */
+export interface PickOptions {
+  title?: string;
+  defaultPath?: string;
 }
 
 export interface CmdDeckApi {
@@ -71,6 +79,10 @@ export interface CmdDeckApi {
   startSupervisor(): Promise<{ started: boolean; error: string | null }>;
   stopSupervisor(): Promise<{ stopped: boolean; error: string | null }>;
   restartSupervisor(): Promise<{ restarted: boolean; error: string | null }>;
+  /** 调起 Finder 选文件：返回绝对路径，取消返回 null */
+  pickFile(options?: PickOptions): Promise<string | null>;
+  /** 调起 Finder 选文件夹：返回绝对路径，取消返回 null */
+  pickDirectory(options?: PickOptions): Promise<string | null>;
 }
 
 declare global {

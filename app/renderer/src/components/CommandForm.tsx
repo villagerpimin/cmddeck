@@ -169,6 +169,20 @@ export default function CommandForm({ commandId, groups, configMtime, onSaved, o
     );
   }
 
+  /** 调起 Finder 选工作目录；取消就保持原值，不把空串写回去 */
+  async function pickCwd(): Promise<void> {
+    setError(null);
+    try {
+      const picked = await window.cmddeck.pickDirectory({
+        title: "选择工作目录",
+        defaultPath: cwd.trim() === "" ? undefined : cwd.trim(),
+      });
+      if (picked !== null) setCwd(picked);
+    } catch (err) {
+      setError(errText(err));
+    }
+  }
+
   async function save(): Promise<void> {
     setError(null);
     setConflict(false);
@@ -240,10 +254,13 @@ export default function CommandForm({ commandId, groups, configMtime, onSaved, o
           {pasteHint !== null && <span className="hint ok">{pasteHint}</span>}
         </label>
 
-        <label className="wide">
+        <div className="field wide">
           <span>工作目录 cwd</span>
-          <input value={cwd} onChange={(e) => { setCwd(e.target.value); }} placeholder="~/Works/my-app" />
-        </label>
+          <div className="field-row">
+            <input value={cwd} onChange={(e) => { setCwd(e.target.value); }} placeholder="~/Works/my-app" />
+            <button type="button" className="btn" onClick={() => { void pickCwd(); }}>选择…</button>
+          </div>
+        </div>
 
         <label>
           <span>类型</span>

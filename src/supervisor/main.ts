@@ -19,6 +19,7 @@ import { killGroup, launch, stopGroup } from "./launcher.ts";
 import { AlreadyRunningError, acquireLock } from "./lock.ts";
 import type { Lock } from "./lock.ts";
 import { InstanceLogger } from "./logger.ts";
+import { sampleProcesses, sumGroupMemory } from "./metrics.ts";
 import { startGroup as startGroupFlow, stopGroup as stopGroupFlow } from "./orchestrator.ts";
 import type { OrchestratorDeps } from "./orchestrator.ts";
 import { logFdMatches, reconcile } from "./reconcile.ts";
@@ -43,6 +44,8 @@ export interface InstanceStatus {
   lastError: string | null;
   // 最近一次健康检查结果；还没查过是 null
   health: HealthResult | null;
+  // 进程组 RSS 合计（字节）：没有进程 / 还没采到时是 null，不是 0
+  memBytes: number | null;
 }
 
 /** 首次启动写出来的最小配置：留一句说明，免得用户以为这文件是自动生成的垃圾 */
@@ -59,6 +62,10 @@ const TAIL_BYTES = 65536;
 const SHUTDOWN_WATCHDOG_MS = 10_000;
 /** mtime 差值容忍度，与 yaml-doc / config-store 保持一致 */
 const MTIME_TOLERANCE_MS = 1;
+/** 内存采样周期：常驻任务的占用变化是分钟级的，5 秒一轮足够，也不至于把 ps 打成高频调用 */
+const METRICS_INTERVAL_MS = 5000;
+/** 状态变化触发的补采延迟：把 starting → running 两次事件合并成一次 ps */
+const METRICS_SETTLE_MS = 50;
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -73,8 +80,11 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
 }
 
-/** 状态由 Instance 现算：state/desiredState/pid 取 state()，其余取 record() */
-export function buildStatus(inst: Instance): InstanceStatus {
+/**
+ * 状态由 Instance 现算：state/desiredState/pid 取 state()，其余取 record()。
+ * memBytes 由调用方从采样表里取——采样是 supervisor 的周期动作，不属于单个实例的状态机。
+ */
+export function buildStatus(inst: Instance, memBytes: number | null = null): InstanceStatus {
   const snap = inst.state();
   const record = inst.record();
   return {
@@ -87,6 +97,7 @@ export function buildStatus(inst: Instance): InstanceStatus {
     restarts: record.restarts,
     lastError: record.lastError,
     health: inst.lastHealth(),
+    memBytes,
   };
 }
 
@@ -218,6 +229,11 @@ export async function main(): Promise<void> {
   // 4. 组装命令 × profile
   const instances = new Map<InstanceId, Instance>();
   const loggers = new Map<InstanceId, InstanceLogger>();
+  // 内存读数：key 是实例 id，value 是进程组 RSS 合计（字节）。pid 没了就把 key 删掉，
+  // 界面据此区分「没跑」与「占 0」——留着一个过期数字是最会骗人的状态
+  const memBytesById = new Map<InstanceId, number | null>();
+  // 状态变化触发的补采句柄：同一轮里多次 notify 只跑一次 ps
+  let metricsTimer: NodeJS.Timeout | null = null;
   // 每条实例当前用的命令定义指纹：配置改了但实例还在跑时，等它停下来再换（见 swapIfStale）
   const defSignatures = new Map<InstanceId, string>();
   const staleDefs = new Map<InstanceId, { def: CommandDef; profile: ProfileDef; signature: string }>();
@@ -285,6 +301,11 @@ export async function main(): Promise<void> {
   // 7. handlers 已随 server 构造注册好，这里 listen
   await server.listen(sockPath);
 
+  // 7.5 内存读数：先采一轮（接管来的实例也要有数），之后按周期刷新
+  sampleMetrics();
+  const metricsTicker = setInterval(sampleMetrics, METRICS_INTERVAL_MS);
+  metricsTicker.unref();
+
   // 8. 信号：shuttingDown 防重入（连按两次 Ctrl-C 只跑一遍）
   let shuttingDown = false;
   const shutdown = (): void => {
@@ -302,6 +323,13 @@ export async function main(): Promise<void> {
         await stateStore.flush();
         // 不关日志会在 exit(0) 时丢掉未 flush 的尾部字节
         await Promise.allSettled([...loggers.values()].map((l) => l.close()));
+        // 内存采样是 unref 的定时器：不挡退出，但停机时也没必要再跑一轮。
+        // 补采定时器必须一起清：它 50ms 后可能正好落在 5s 停进程窗口里
+        clearInterval(metricsTicker);
+        if (metricsTimer !== null) {
+          clearTimeout(metricsTimer);
+          metricsTimer = null;
+        }
         configStore.close();
         await server.close();
       } finally {
@@ -324,6 +352,9 @@ export async function main(): Promise<void> {
   /** 建一个实例并接进状态 / 事件流（初次组装与配置变更共用这一条路径） */
   function createInstance(def: CommandDef, profile: ProfileDef): Instance {
     const id = `${def.id}/${profile.id}` as InstanceId;
+    // 实例重建（配置变更 / 停下来换定义）也意味着旧读数作废：
+    // 不清掉的话界面会拿上一轮进程组的数字冒充新实例的占用
+    memBytesById.delete(id);
     const logPath = instanceLogPath(logRoot, id);
     // pipe 模式下日志的唯一写者是子进程（fd 直连），logger 只读，所以用 tailer
     const logger = new InstanceLogger({ filePath: logPath, mode: def.io === "pipe" ? "tailer" : "writer" });
@@ -357,7 +388,14 @@ export async function main(): Promise<void> {
       stateStore
         .set(id, inst.record())
         .catch((e: unknown) => console.warn("状态落盘失败（降级，不中断进程管理）:", e));
-      server.broadcast({ type: "state", instanceId: id, ...buildStatus(inst) });
+      // 读数只在「进程确实在跑」时才有意义：crashed / failed / stopped 一律清掉。
+      // 不能只看 pid 是否为 null——崩溃后 Instance 故意保留 pid/pgid 当残留现场，
+      // 只按 pid 判会让界面一直挂着上一轮的数字。
+      const snap = inst.state();
+      const live = snap.state === "running" || snap.state === "unhealthy" || snap.state === "starting";
+      if (!live || snap.pid === null) memBytesById.delete(id);
+      else if (!memBytesById.has(id)) scheduleMetrics();
+      server.broadcast({ type: "state", instanceId: id, ...buildStatus(inst, memBytesById.get(id) ?? null) });
       // 定义改过但当时还在跑：等它停下来再换上新定义
       swapIfStale(id, inst);
     });
@@ -383,6 +421,65 @@ export async function main(): Promise<void> {
     });
   }
 
+  /**
+   * 采一轮常驻任务的内存占用：ps 扫一次全表，按 pgid 汇总整组 RSS。
+   *
+   * 汇总整组而不只看组长：`frpc -c frpc.toml` 这类命令真正吃内存的是 shell 下面那个子进程，
+   * 组长往往只是一层壳。组已经不在时读数是 null 而不是 0——界面才分得清「没跑」和「占 0」。
+   *
+   * 归属校验一步都不能省：进程退出后 Instance 仍保留 pid/pgid（崩溃现场要留着给残留守卫看），
+   * 而 pid 会被系统回收、pgid 会被复用给无关进程组。少了这一条，界面就会把别人的 RSS
+   * 报成这条常驻任务的占用——和 stop 路径「身份对不上就一个信号都不发」是同一个原则。
+   */
+  function sampleMetrics(): void {
+    const groups = new Map<number, InstanceId[]>();
+    for (const [id, inst] of instances) {
+      const rec = inst.record();
+      const pgid = rec.pgid;
+      if (pgid === null || !Number.isInteger(pgid) || pgid <= 1) {
+        memBytesById.delete(id);
+        continue;
+      }
+      if (
+        !groupAlive(pgid) ||
+        rec.pid === null ||
+        rec.procStartTime === null ||
+        !matchesIdentity(rec.pid, { startTime: rec.procStartTime })
+      ) {
+        memBytesById.delete(id);
+        continue;
+      }
+      const ids = groups.get(pgid);
+      if (ids === undefined) groups.set(pgid, [id]);
+      else ids.push(id);
+    }
+    if (groups.size === 0) return;
+    const samples = sampleProcesses();
+    // ps 这一轮失败：保留上一次读数，不凭一次失败把界面清零
+    if (samples === null) return;
+    const sums = sumGroupMemory(samples, groups.keys());
+    for (const [pgid, ids] of groups) {
+      const bytes = sums.get(pgid) ?? null;
+      for (const id of ids) {
+        const prev = memBytesById.get(id) ?? null;
+        if (bytes === null) memBytesById.delete(id);
+        else memBytesById.set(id, bytes);
+        // 只在读数变化时广播：稳定运行的实例不必每 5 秒吵一次订阅者
+        if (prev !== bytes) server.broadcast({ type: "metrics", instanceId: id, memBytes: bytes });
+      }
+    }
+  }
+
+  /** 合并同一轮状态变化里的补采：starting → running 只跑一次 ps */
+  function scheduleMetrics(): void {
+    if (metricsTimer !== null) return;
+    metricsTimer = setTimeout(() => {
+      metricsTimer = null;
+      sampleMetrics();
+    }, METRICS_SETTLE_MS);
+    metricsTimer.unref();
+  }
+
   /** 配置变更后把实例集合调整成配置描述的样子 */
   function applyConfig(next: Config): void {
     config = next;
@@ -398,6 +495,7 @@ export async function main(): Promise<void> {
       instances.delete(id);
       defSignatures.delete(id);
       staleDefs.delete(id);
+      memBytesById.delete(id);
       if (inst !== undefined && isActive(inst)) {
         void inst
           .stop(true)
@@ -490,7 +588,7 @@ export async function main(): Promise<void> {
     };
     const snapshot = (): { instances: Record<string, InstanceStatus> } => {
       const out: Record<string, InstanceStatus> = {};
-      for (const [id, inst] of instances) out[id] = buildStatus(inst);
+      for (const [id, inst] of instances) out[id] = buildStatus(inst, memBytesById.get(id) ?? null);
       return { instances: out };
     };
     const tail = (params: any): { offset: number; data: string } => {
@@ -560,7 +658,7 @@ export async function main(): Promise<void> {
           profiles: def.profiles.map((p) => p.id),
           group: def.group,
           io: def.io,
-          // 左侧列表右键「复制命令」用；模板原文（{var} 不展开），与详情页显示一致
+          // 左侧列表悬停提示用；模板原文（{var} 不展开），与详情页显示一致
           cmd: def.cmd,
           cwd: def.cwd,
         })),
@@ -682,7 +780,10 @@ export async function main(): Promise<void> {
         return { commandId, path: target, mtimeMs };
       },
       "instances.list": async () => snapshot(),
-      "instances.status": async (params: any) => buildStatus(find(params.instanceId)),
+      "instances.status": async (params: any) => {
+        const inst = find(params.instanceId);
+        return buildStatus(inst, memBytesById.get(params.instanceId as InstanceId) ?? null);
+      },
       "instances.start": async (params: any) => {
         await find(params.instanceId).start();
         return { ok: true };

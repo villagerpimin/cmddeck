@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  validateCommandName,
   validateConfigPath,
   validateGroupName,
   validateNewConfigPath,
@@ -34,4 +35,11 @@ test("新路径查重按 trim 后比较", () => {
   assert.equal(validateNewConfigPath("b.yaml", ["a.yaml"]), null);
   // 空值优先报空，而不是报重复
   assert.equal(validateNewConfigPath("", [""]), "路径不能为空");
+});
+
+test("命令显示名：非空且不含换行", () => {
+  assert.equal(validateCommandName("frp内网穿透"), null);
+  assert.equal(validateCommandName("frp 内网穿透"), null);
+  assert.notEqual(validateCommandName("   "), null);
+  assert.notEqual(validateCommandName("a\nb"), null);
 });

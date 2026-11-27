@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 import type { CommandInfo } from "../types.ts";
+import { instanceLabel } from "../lib/instance-label.ts";
 
 export interface SearchPaletteProps {
   commands: CommandInfo[];
@@ -29,7 +30,8 @@ export default function SearchPalette({ commands, onSelect, onClose }: SearchPal
         out.push({
           instanceId: `${cmd.id}/${profile}`,
           label: cmd.name,
-          hint: `${cmd.id}/${profile}${cmd.group === null ? "" : ` · ${cmd.group}`}`,
+          // 跟侧栏同一套规则：单 profile 且名为 default 时不显示 /default 后缀
+          hint: `${instanceLabel(cmd.id, profile, cmd.profiles)}${cmd.group === null ? "" : ` · ${cmd.group}`}`,
         });
       }
     }

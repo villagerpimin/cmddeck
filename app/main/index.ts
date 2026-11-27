@@ -1,6 +1,7 @@
 import {
   app,
   BrowserWindow,
+  dialog,
   globalShortcut,
   ipcMain,
   Menu,
@@ -9,12 +10,13 @@ import {
   Tray,
 } from "electron";
 import { writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { SupervisorBridge } from "./bridge.ts";
 import { SupervisorProcess } from "./supervisor-process.ts";
 import { buildTrayMenu, hasAlert, trayTooltip, type TrayInstance, type TrayMenuItem } from "./tray-menu.ts";
 import { dataHome } from "../../src/shared/home.ts";
+import { expandTilde } from "../../src/shared/paths.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -160,9 +162,12 @@ function makeWindow(): BrowserWindow {
     w.webContents.once("did-finish-load", () => {
       setTimeout(() => {
         // CMDECK_SHOT=<path> 存一张窗口截图；CMDECK_SMOKE_TAB=<tab 文案> 先切到那个 tab，
-        // 调界面时能直接看到目标面板，而不是只看默认的概览页
+        // 调界面时能直接看到目标面板，而不是只看默认的概览页。
+        // CMDECK_SMOKE_JS=<表达式> 在截图前注入页面：右键菜单、编辑表单这类
+        // 必须交互才出现的状态，靠它摆出来。
         const shotPath = process.env.CMDECK_SHOT;
         const tabName = process.env.CMDECK_SMOKE_TAB;
+        const injectJs = process.env.CMDECK_SMOKE_JS;
         void (async (): Promise<string> => {
           if (tabName !== undefined && tabName !== "") {
             await w.webContents.executeJavaScript(`(() => {
@@ -171,6 +176,10 @@ function makeWindow(): BrowserWindow {
               return b !== undefined;
             })()`);
             await new Promise((r) => { setTimeout(r, 400); });
+          }
+          if (injectJs !== undefined && injectJs !== "") {
+            await w.webContents.executeJavaScript(injectJs);
+            await new Promise((r) => { setTimeout(r, 600); });
           }
           if (shotPath !== undefined) {
             const img = await w.webContents.capturePage();
@@ -288,6 +297,42 @@ async function bootstrap(): Promise<void> {
     refreshTray();
   }
 }
+
+/**
+ * 系统文件选择框的默认位置：`~` 要展开（Finder 不认波浪号），
+ * 相对路径没有可靠的解析基准，宁可不传、让对话框落在系统上次的位置。
+ */
+function dialogDefaultPath(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const value = raw.trim();
+  if (value === "") return undefined;
+  const expanded = expandTilde(value);
+  return isAbsolute(expanded) ? expanded : undefined;
+}
+
+/** renderer 只能指定标题与默认位置，properties 由调用方固定，避免越权选目录/多选 */
+function openDialogOptions(params: unknown, kind: "file" | "directory"): Electron.OpenDialogOptions {
+  const raw = (params ?? {}) as { title?: unknown; defaultPath?: unknown };
+  const fallback = kind === "file" ? "选择配置文件" : "选择文件夹";
+  const title = typeof raw.title === "string" && raw.title.trim() !== "" ? raw.title.trim() : fallback;
+  const options: Electron.OpenDialogOptions = {
+    title,
+    properties: kind === "file" ? ["openFile"] : ["openDirectory", "createDirectory"],
+  };
+  const defaultPath = dialogDefaultPath(raw.defaultPath);
+  if (defaultPath !== undefined) options.defaultPath = defaultPath;
+  return options;
+}
+
+/** 弹出选择框；取消返回 null（调用方据此保持原值） */
+async function pickPath(params: unknown, kind: "file" | "directory"): Promise<string | null> {
+  const options = openDialogOptions(params, kind);
+  const result = win === null ? await dialog.showOpenDialog(options) : await dialog.showOpenDialog(win, options);
+  return result.canceled ? null : (result.filePaths[0] ?? null);
+}
+
+ipcMain.handle("cmddeck:pick-file", async (_e, params: unknown) => pickPath(params, "file"));
+ipcMain.handle("cmddeck:pick-directory", async (_e, params: unknown) => pickPath(params, "directory"));
 
 /** 界面顶部状态条：连接状态由 bridge 给，能不能「停止」由是否本次拉起决定 */
 ipcMain.handle("cmddeck:supervisor-info", () => ({

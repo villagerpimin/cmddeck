@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { RpcClient } from "../src/supervisor/ipc.ts";
+import { buildDuplicateCommand } from "../app/renderer/src/lib/duplicate-command.ts";
 import { mkTmpDir, pgrepGroup, startSupervisor, waitFor } from "./helpers.ts";
 
 /** 每个用例都自带一份配置：分组、备注、profile.files 都要覆盖到 */
@@ -227,5 +228,34 @@ test("两个并发 upsert：只有一个成功，另一个撞 mtime 冲突", asy
 
     const ids = await listIds(cli);
     assert.equal(ids.filter((id) => id.startsWith("race-")).length, 1);
+  });
+});
+
+test("复制命令：整份配置写入后新实例是 stopped，不会跟着源命令自动跑", async () => {
+  await withFixture(async ({ cli }) => {
+    // 源命令先跑起来：复制出来的实例绝不能跟着启动
+    await cli.request("instances.start", { instanceId: "sleeper/default" });
+    const before = await cli.request<{ instances: Record<string, { state: string }> }>("instances.list");
+    assert.equal(before.instances["sleeper/default"]?.state, "running");
+
+    const got = await cli.request<{ command: Record<string, unknown> | null }>("commands.get", { commandId: "sleeper" });
+    assert.ok(got.command !== null);
+    const dup = buildDuplicateCommand(got.command, ["sleeper", "second"], ["sleeper", "second"]);
+    await cli.request("commands.upsert", { command: dup });
+
+    const after = await cli.request<{
+      instances: Record<string, { state: string; desiredState: string }>;
+    }>("instances.list");
+    assert.equal(after.instances["sleeper-copy/default"]?.state, "stopped");
+    assert.equal(after.instances["sleeper-copy/default"]?.desiredState, "stopped");
+    // 源实例不受影响，仍在 running
+    assert.equal(after.instances["sleeper/default"]?.state, "running");
+
+    // 配置本身是「一套一样的」：cmd 与 profile.files 都跟过来
+    const copy = await cli.request<{ command: Record<string, unknown> | null }>("commands.get", {
+      commandId: "sleeper-copy",
+    });
+    assert.equal(copy.command?.cmd, "sleep 60");
+    assert.deepEqual(copy.command?.profiles, [{ id: "default", files: ["./sleeper.conf"] }]);
   });
 });
